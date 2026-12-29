@@ -5,19 +5,21 @@ description: Add one new task to BACKLOG.md in the project task format with stab
 
 # Add backlog task
 
-Add a single implementation-ready task to the backlog store. Contract: `.ai-task/docs/ai-task-backlog-contract.md` (profile: `docs/`) (**explicit-deps** scheduling).
+Add a single implementation-ready task to the backlog store. Contract: [backlog contract](../../docs/ai-task-backlog-contract.md) (**explicit-deps** scheduling).
 
-**How the task gets written (file store).** If the repo has a file-per-task store (`backlog/tasks/*.md` populated, `backlog/index-skeleton.md` present), do not hand-author the file. Run `add`, which writes `backlog/tasks/<TASK-ID>.md`, refreshes the id registry and regenerates the index, in that order:
+**How the task gets written (file store).** If the repo has a file-per-task store (`backlog/index-skeleton.md` with task files or, for an empty store, `backlog/tasks/.gitkeep`), do not hand-author the file. Run `add`, which writes `backlog/tasks/<TASK-ID>.md`, calls the registry helper and regenerates the index, in that order. From the project root, set `KIT` to the absolute path of the kit clone and run the following command.
 
 ```bash
-python scripts/backlog-store.py add WEB-152 --phase "Phase 3: Search" --title "…" --context "…" --dod "…" --priority P2 --size M --verify python-quick
+python3 "$KIT/scripts/backlog-store.py" --repo . add WEB-152 --phase "Phase 3: Search" --title "…" --context "…" --dod "…" --priority P2 --size M --verify python-quick
 ```
 
-In a consuming repo the tool is the vendored `.ai-task/scripts/backlog-store.py`. Add `--depends-on`, `--agent`, `--source`, `--incident`, `--docs`, `--risk` and `--status` as the task needs them; `--new-phase` opens a phase and writes its heading into `backlog/index-skeleton.md`, where you then add the preamble. The command refuses an id that already has a file, a phase heading the skeleton does not declare, and any metadata `check` would reject, so a rejected add leaves nothing behind. Never edit the generated `BACKLOG.md` by hand.
+When the project has a vendored helper, you can also run `python3 .ai-task/scripts/backlog-store.py add` with the same arguments. For the ID registry, use `python3 "$KIT/scripts/backlog-id-registry.py" --repo .` before the subcommand. Add `--depends-on`, `--agent`, `--source`, `--incident`, `--docs`, `--risk` and `--status` as the task needs them; `--new-phase` opens a phase and writes its heading into `backlog/index-skeleton.md`, where you then add the preamble. Check a fresh registry scan before allocation. The destination check covers only active files. An archived ID can slip through. After writing, verify the saved registry against the scan of the updated store even if `add` succeeded. Never edit the generated `BACKLOG.md` by hand.
 
-Only in a non-migrated repo (no task files) is the edit target the inline `BACKLOG.md`, hand-authored in the format below.
+The first task in an empty store also uses `add`. Edit `BACKLOG.md` directly only for a handwritten inline backlog without a split store. If the layout is incomplete, stop and resolve the missing store files before writing. Never treat a generated index as an inline backlog.
 
 ## Inputs to read first
+
+For a new Codex assignment, use the [card-writing setting](../ai-task-teamlead/reference.md#codex-model-and-effort-by-stage) when the scope is settled. Use the decomposition setting when defining requirements or acceptance criteria.
 
 1. **`BACKLOG.md`** and, when present, **`backlog/tasks/*.md`** — phases, ordering, numbering, style.
 2. **`PRD.md`** and **`TECHSPEC.md`** (when present).
@@ -51,7 +53,7 @@ Verify: python-quick
 **Cancel, defer, or delete.** These three are easy to confuse, and picking the wrong one is how a decision gets lost.
 
 - `- [~]` **deferred** — paused with intent, someone means to come back to it. Stays in the active backlog, on purpose: it is meant to keep being seen.
-- `- [c]` **canceled** — decided against, superseded, duplicate, obsolete. Rotates to the archive like a done task, and requires `Canceled: <date> - <reason>`. `backlog-store.py check` exits 1 without that line, and `add --status c` refuses without `--canceled`.
+- `- [c]` **canceled** — decided against, superseded, duplicate, obsolete. Rotates to the archive like a done task, and requires `Canceled: <date> - <reason>`. Use a nonblank `--canceled` value with `add --status c`. Review the date and reason yourself. In a split store, `check` checks only for the field prefix.
 - **delete the file** — only when the task never should have existed: a typo, a wrong id, a block created by mistake. There is no decision here worth preserving.
 
 The test: if you cannot write the reason, it is deferred, not canceled. If the reason is worth nobody's time to read, it is a delete.
@@ -62,8 +64,8 @@ Rules:
 
 - Keep **`AREA`** (prefix) consistent with nearby tasks.
 - **Numeric suffix only** after the last hyphen: `BUG-003`, `WEB-010`. Do not use letter suffixes (`BUG-B1`, `BUG-D1`); put batch labels in the title (for example `BUG-003 [batch-B] …`).
-- Pick the **next free number** in that prefix. If `backlog/id-registry.toml` exists (repo uses **sdlc-backlog-rotate**), read its `next_free` for the prefix (or run the vendored helper `python .ai-task/scripts/backlog-id-registry.py scan --json`; in the ai-sdlc-local-kit profile itself the helper is at `python scripts/backlog-id-registry.py scan --json`) — closed tasks may have been archived, so the active `BACKLOG.md` alone undercounts. **Never** pick a suffix ≤ `max_seen` for that prefix. With no registry, scan existing ids in `BACKLOG.md`.
-- On the file store, `add` runs the registry update and the regeneration for you, in that order. Only in a non-migrated repo do you run the helper's `update` yourself (`python .ai-task/scripts/backlog-id-registry.py update --reason "<id> allocated"`; in the ai-sdlc-local-kit profile `python scripts/backlog-id-registry.py update ...`). It moves the floor AND rewrites the `next ids:` line of the backlog header, which nobody maintains by hand.
+- Pick the **next free number** in that prefix. If `backlog/id-registry.toml` exists (repo uses **sdlc-backlog-rotate**), read its `next_free` for the prefix (or run `python3 "$KIT/scripts/backlog-id-registry.py" --repo . scan --json` from the project root) — closed tasks may have been archived, so the active `BACKLOG.md` alone undercounts. **Never** pick a suffix ≤ `max_seen` for that prefix. With no registry, use the same scan to include archived IDs.
+- On the file store, `add` attempts the registry update before regenerating the index. For an inline backlog, set `KIT` to the absolute kit path and run `python3 "$KIT/scripts/backlog-id-registry.py" --repo . update --reason "<id> allocated"` from the project root. It moves the floor AND rewrites the `next ids:` line of the backlog header, which nobody maintains by hand.
 - **`Depends on`** — technical predecessors (comma-separated ids), or empty only when truly independent.
 - **`Size:`** — use only `S`, `M`, or `L`. Never write `XL`, `XXL`, `Epic`, or similar values.
 - **`Agent:`** — `auto` by default; `human` only for coordination-only work (no `ai-task run`).
@@ -118,16 +120,14 @@ fine; leaving it in silently is not. What the executor can and cannot do is a st
 rather than a guess, kept where the executor's own rules live. When the list does not
 settle the question, ask instead of assuming.
 
-One pair from a real request for a custom font (PT Serif instead of system-ui):
+Example for a custom font such as PT Serif.
 
 | The line as written | What a headless runner can do with it |
 |---------------------|---------------------------------------|
 | Contrast of at least 4.5:1 in both themes | Computable from the token values, so it stays in the worker DoD |
 | No clipped glyphs, no overlapping lines, no column overflow and no substituted font on the named layout elements | Only the substituted font has a proxy the worker can compute (the built CSS names the family, the font file is served). The other three need a real render - restate them or move them to manual acceptance |
 
-Both lines are checkable, because the author had already replaced an adjective with them.
-The run still ended with its only PR closed on verify-fail, because the second line asked
-for evidence the worker could not produce.
+Assign the second check to a worker with access to a real renderer, or include it in manual acceptance.
 
 ## Oversized requests
 
@@ -138,6 +138,29 @@ If the requested task would be XL+ ("whole phase", multi-day, several independen
 - Use `Size: L` only when the task has one coherent DoD, one primary `Verify:` profile, and should make visible progress within the repo stall timeout.
 - Hand broad or ambiguous splits to **ai-task-product** instead of guessing.
 
+## Acceptance criteria for performance work
+
+When the task promises a performance change or protects a performance requirement,
+put the scenario and representative workload in Task Context. For an improvement,
+include the baseline or describe how to capture it on the unchanged version.
+
+In Task DOD, name the metric, observation window, project target or comparison rule,
+and behavior that must stay correct. For example, require a drop in median time
+until a filtered list is usable beyond the observed variation between baseline runs.
+Use the same dataset and check that the rows and order still match.
+For suspected accumulation, repeat the action and its reversal after warm-up and
+compare what remains at the same point in each cycle.
+
+Name the trade-off the change could cause. For example, when reducing memory use,
+specify whose memory to measure and which interactions might slow down. Carry the
+project's tail latency and error limits into Task DOD where they apply. Without an
+agreed limit or comparison rule, record the measurement as a diagnostic.
+
+Define when the user can actually complete the action. If a view keeps old data
+while switching periods, specify which updates must arrive before editing resumes.
+If rollback compatibility matters, name the saved change the user must still see
+after reverting. Keep unrelated tasks on their usual checks.
+
 ## Placement rules
 
 1. Insert into the most relevant phase.
@@ -147,17 +170,18 @@ If the requested task would be XL+ ("whole phase", multi-day, several independen
 
 ## Selection with ai-task
 
-When `.ai-task/` exists, the next task for delivery comes from **`ai-task plan`** or the first id in **`ai-task backlog-order`**, not the first `- [ ]` in the file. Without `.ai-task`, implement skills use **`backlog-order`** only. Place new tasks so `Depends on` and `Priority` match the intended schedule.
+Use `ai-task plan --strict --batch 1 --json` for the next eligible task only in a working v2 project. With no runtime or read-only legacy state, use `ai-task backlog-order --autonomous --json` as a preview. Check actual dependencies in active and archived blocks before dispatch. Skip `Agent: human` and unresolved work even if an ID appears in the list. Set `Depends on` and `Priority` to express the intended schedule.
 
 ## Quality gates before finalizing
 
-- **`python scripts/backlog-store.py check` exits 0** (consuming repo: the vendored `.ai-task/scripts/backlog-store.py`). This is the gate, and it runs whether or not `.ai-task/` exists. It covers what used to be listed here as prose: id shape, unique id, the metadata lines the scheduler acts on, no XL size, and a phase heading the skeleton actually declares. A mistyped heading fails here rather than forking the phase in silence.
+- In a file store, run `python3 "$KIT/scripts/backlog-store.py" --repo . check` from the project root or use `python3 .ai-task/scripts/backlog-store.py check` with a matching vendored copy. Require exit 0. Inspect the card’s metadata. Match its ID to the filename and verify the checkbox and intended phase in the card and index. The phase check flags unknown nonempty headings only when the skeleton declares phases. A card without a heading can pass.
+- In an inline backlog, inspect each new block in `BACKLOG.md` directly. The store check skips this layout. For an open task, run `ai-task backlog-order --json` and review its position and dependencies. This queue lists only open tasks. Verify completed, canceled and deferred entries in the backlog itself.
 - Context and DoD testable. For a rendered or visual outcome, every acceptance line is
   checkable rather than a quality adjective on its own, AND the executor that will be
   asked to prove it can run the check - see "Testable DoD when the outcome is visual" and
   the subsection after it. **No tool can check this line; it is the one that needs you.**
 - Priority, dependencies and the phase are judgment calls the tool takes on trust. Re-read them once against the rest of the backlog before finishing.
-- Where `.ai-task/` exists, `ai-task dor` remains the richer report (review registry, rebuild-invariant reminders). It is a supplement, not the gate.
+- In a working v2 project, `ai-task dor` remains the richer report (review registry, rebuild-invariant reminders). It is a supplement, not the gate.
 
 ## Called from sdlc-backlog-retroactive
 
@@ -168,10 +192,10 @@ When `.ai-task/` exists, the next task for delivery comes from **`ai-task plan`*
 | Checkbox | `- [x]` (work already landed) |
 | `Agent:` | `human` (post-hoc documentation, not `ai-task run`) |
 | Task Context / Task DOD | From `git diff` / recent commits (what changed), not forward plan |
-| Placement | Insert **before the first open `- [ ]`** (completed section); still pick the right phase heading |
+| Placement | Choose the appropriate phase. In an inline backlog, insert before the first open task. In a file store, let the generator order the index. |
 | PRD / TECHSPEC | Optional; diff is the primary source |
 
-Everything else in this skill still applies: contract id shape, `Size` S/M/L only, `Depends on`, `Verify` from peer tasks, XL+ → split via **ai-task-product**, and `backlog-store.py check` as the gate. A retroactive block is written with the same `add`, passing `--status x --agent human`.
+Apply the ID, size, dependency and verification rules above. Use **ai-task-product** to split oversized work. In a file store, use `add` with `--status x --agent human` and run the store check. In an inline backlog, inspect the completed block directly.
 
 ## Output expectations
 

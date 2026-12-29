@@ -1,41 +1,30 @@
 """Tracked backlog index guard: generate, refresh, verify.
 
+CI needs to check the generated BACKLOG.md even in a checkout without local helpers.
+
 This module closes that gap with ONE TRACKED, self-contained file in the
 consumer, ``scripts/backlog-index-guard.py``, whose body is the store's own
 code - bundled, never re-implemented:
 
 - the bundle is ``ai_task/_shared.py`` + ``ai_task/backlog.py`` +
-  ``ai_task/backlog_store.py`` concatenated with their intra-package imports
-  stripped (those three import only the stdlib and each other), plus a small
-  generated CLI trailer exposing ``check`` (what CI runs), ``regenerate``
+  ``ai_task/backlog_store.py`` concatenated. Imports between the bundled modules
+  are removed. The optional index_guard import stays inside its try block. A
+  generated CLI trailer exposes ``check`` (what CI runs), ``regenerate``
   (the fix) and ``source-hash`` (provenance);
-- it is TRACKED on purpose. That is the single documented exception to the
-  data-tracked / tool-gitignored split (docs/ai-task.md): CI must run the
-  guard from a plain checkout, so the guard - and only the guard - travels
-  with the data it guards. Writers keep using the vendored store;
-- staleness is detectable rather than silently old, by two detectors covering
-  two different hops. The file embeds ``GUARD_SOURCE_SHA256`` over its own
-  inputs, and ``backlog-store.py guard --check`` recomputes that digest from
-  the modules PRESENT IN THAT REPO: it catches a hand-edited guard, or one
-  left behind by an init that refreshed the modules. It deliberately cannot
-  see the profile - a consumer has no path to it - so a repo that has not
-  re-initialized reads ``fresh`` while the profile moves on. Closing that hop
-  is ``ai-task init``, which re-vendors and rewrites; the guard being tracked
-  is what turns that refresh into a git diff instead of a silent update.
+- commit the guard so CI can run from a plain checkout. Keep bootstrap
+  helpers local. In projects marked own, configure Git exclusions yourself.
+- `backlog-store.py guard --check` compares the tracked guard with the
+  modules beside the running tool. Use the same kit version for the check
+  and regeneration. Repeating init on v2 leaves the vendored copy unchanged.
 
 Bundling rather than vendoring the package: the consumer's tracked tree gains
 ONE obviously-generated artifact instead of an ``ai_task/`` subpackage, and a
 future intra-package import that would silently break a vendored copy at CI
-time instead breaks :func:`build_guard_source` here, inside ai-sdlc-local-kit's own
-test suite.
+time instead breaks :func:`build_guard_source` at generation time.
 
-The generated file is deliberately byte-identical in every repo (no path
-probing in the header), so the digest means the same thing everywhere. It is
-also NOT named ``backlog-store.py``: ``backlog_store.GENERATOR_RELS`` resolves
-the regenerate command named in the index marker from the tool paths present
-in the tree, and a second file with that name would make the marker - and so
-the guard's own byte comparison - differ between a local run and a CI
-checkout.
+The guard and the index marker use no machine-specific paths. A clean
+checkout can regenerate the index with the tracked guard even when neither
+the kit nor the vendored helper is present.
 """
 
 from __future__ import annotations
@@ -44,14 +33,15 @@ import ast
 import hashlib
 import io
 import tokenize
+from collections.abc import Callable
 from pathlib import Path
 
 from ai_task._shared import die
 
 # Destination in the consuming repo, relative to its root. Tracked.
 GUARD_REL = "scripts/backlog-index-guard.py"
-# Bundled store modules, in dependency order (each may import only the stdlib
-# and modules earlier in this tuple).
+# The bundle orders the modules by dependency. The optional index_guard
+# import stays inside its try block.
 GUARD_MODULES: tuple[str, ...] = ("_shared.py", "backlog.py", "backlog_store.py")
 # Bump when the bundling layout (header/trailer/assembly) changes so every
 # consumer's digest moves and `guard --check` reports the copy as stale.
@@ -77,11 +67,9 @@ _BUNDLED_IMPORT_NAMES = tuple(f"ai_task.{Path(name).stem}" for name in GUARD_MOD
 GUARD_HEADER = '''#!/usr/bin/env python3
 """GENERATED FILE - DO NOT EDIT. Backlog index guard.
 
-The file-per-task backlog store's own code, bundled into one self-contained
-script so a plain checkout - a CI runner, which never has the gitignored
-`.ai-task/` tree - can verify that BACKLOG.md still equals a fresh
-regeneration from `backlog/tasks/`. Tracked on purpose: the store tool is
-otherwise operator-local, and CI cannot run a tool it never checks out.
+This self-contained script verifies that BACKLOG.md matches the index
+generated from `backlog/tasks/`. Commit it so CI can run the store checks
+without a local kit installation or a project runtime.
 
 Usage:
     python3 @@GUARD_REL@@ check        # exit 1 when the index drifted (CI)
@@ -92,13 +80,11 @@ A repo that has not migrated to the file-per-task store (no
 `backlog/index-skeleton.md`) passes `check` untouched - there is no generated
 index to guard.
 
-Refresh - never hand-edit - with the backlog store tool:
-    python3 .ai-task/scripts/backlog-store.py guard
-`guard --check` exits 1 when this file is stale or hand-edited, and
-`ai-task init` rewrites it whenever the profile moves; being tracked, every
-refresh shows up in `git status` instead of ageing silently.
+Refresh from the project root using the absolute kit path in KIT:
+    python3 "$KIT/scripts/backlog-store.py" --repo . guard
+Add --check for a read-only comparison. Review and commit any change.
 
-Bundled from: @@MODULES@@ (intra-package imports, comments and docstrings
+Bundled from: @@MODULES@@ (imports between bundled modules, comments and docstrings
 stripped).
 Source digest: sha256:@@SHA@@ (bundle format @@FORMAT@@).
 """
@@ -167,10 +153,7 @@ def guard_main(argv: list[str] | None = None) -> int:
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
-        # The problem text names the store tool, which lives in the gitignored
-        # `.ai-task/` tree - right for the operator who will fix this locally,
-        # absent for whoever is reading a CI log. Name the fix that works from
-        # a plain checkout too.
+        # Give CI readers a local fix that works without the kit.
         print(
             f"fix: edit backlog/tasks/<TASK-ID>.md, then run `python3 "
             f"{GUARD_REL} regenerate` (works from any checkout) and commit "
@@ -205,7 +188,7 @@ def _read_modules(modules_dir: Path) -> list[tuple[str, str]]:
         if not path.is_file():
             die(
                 f"cannot build the backlog index guard: {path} not found "
-                "(re-run `ai-task init` to refresh the vendored store modules)"
+                "(use the complete store tool from the matching kit checkout)"
             )
         sources.append((name, path.read_text(encoding="utf-8")))
     return sources
@@ -249,13 +232,13 @@ def _is_ai_task(name: str) -> bool:
 
 
 def _strip_module(name: str, source: str) -> str:
-    """Module body with `__future__` and bundled intra-package imports removed.
+    """Module body with `__future__` and imports between bundled modules removed.
 
     Dies loudly on any other ``ai_task`` import that is not wrapped in an
     ImportError-guarded ``try`` (the store's own optional hook back into this
     module is - it degrades to "guard generation unavailable" inside the
     bundle). That refusal is the point: a new hard dependency must break the
-    bundler in ai-sdlc-local-kit's test suite, not the guard in someone's CI.
+    bundler at generation time.
     """
     tree = ast.parse(source, filename=name)
     dropped: set[int] = set()
@@ -404,7 +387,7 @@ def build_guard_source(modules_dir: Path | None = None) -> str:
     for name, text in sources:
         parts.append(
             "# ===========================================================================\n"
-            f"# ai_task/{name} (bundled, intra-package imports stripped)\n"
+            f"# ai_task/{name} (bundled)\n"
             "# ===========================================================================\n"
             f"{_strip_comments_and_docstrings(_strip_module(name, text))}\n"
         )
@@ -419,15 +402,20 @@ def guard_applies(root: Path) -> bool:
     return (root / SKELETON_REL).is_file() or (root / GUARD_REL).is_file()
 
 
-def write_guard(root: Path, *, modules_dir: Path | None = None) -> tuple[Path, str]:
+def write_guard(
+    root: Path, *, modules_dir: Path | None = None, publish: Callable[[Path, bytes], None] | None = None,
+) -> tuple[Path, str]:
     """Create or refresh the tracked guard. Returns (path, created|updated|unchanged)."""
     dest = root / GUARD_REL
     source = build_guard_source(modules_dir)
     if dest.is_file() and dest.read_text(encoding="utf-8") == source:
         return dest, "unchanged"
     action = "updated" if dest.exists() else "created"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(source, encoding="utf-8")
+    if publish is None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(source, encoding="utf-8")
+    else:
+        publish(dest, source.encode())
     return dest, action
 
 
@@ -436,19 +424,21 @@ def guard_status(root: Path, *, modules_dir: Path | None = None) -> tuple[str, s
     dest = root / GUARD_REL
     if not dest.is_file():
         missing = (
-            f"{GUARD_REL} not generated - run `backlog-store.py guard` and "
-            "commit it, so this repo's CI can run the index guard"
+            f"{GUARD_REL} is missing. Check the target path, then repeat the same "
+            "store command with `guard` in place of `guard --check`. "
+            "Review and commit the generated file."
         )
         return "missing", missing
     if dest.read_text(encoding="utf-8") != build_guard_source(modules_dir):
         stale = (
-            f"{GUARD_REL} differs from the store modules in this repo "
-            "(hand-edited, or left behind by an `ai-task init` that refreshed "
-            "them) - run `backlog-store.py guard` and commit the refresh"
+            f"{GUARD_REL} differs from what the running store tool generates. "
+            "Check the tool version and local edits before replacing the file. "
+            "Repeat the same store command with `guard` in place of `guard --check`. "
+            "Review and commit the changes."
         )
         return "stale", stale
     fresh = (
-        f"{GUARD_REL} matches the store sources "
+        f"{GUARD_REL} matches what the running store tool generates "
         f"(sha256:{source_digest(modules_dir)})"
     )
     return "fresh", fresh

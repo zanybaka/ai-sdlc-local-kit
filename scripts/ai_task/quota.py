@@ -1,7 +1,7 @@
 """Quota domain for the ai-task CLI.
 
-Claude subscription quota supervision extracted verbatim from
-scripts/ai-task.py: the rolling-window model (QuotaWindow, aliases,
+Claude subscription quota supervision, split out of the former single-file
+entrypoint: the rolling-window model (QuotaWindow, aliases,
 statusLine snapshot parsing), the [quota] policy readers with their
 pessimistic reservation defaults ([quota.reservations], S=5/M=8/L=10,
 unknown=5), snapshot freshness + quota_status assembly, refresh-source
@@ -13,9 +13,20 @@ building/appending/summaries, reservation calibration (percentiles,
 recommendations, the [quota.reservations] patch), quota-aware fallback
 routing, and the repo-agnostic statusLine settings snippet.
 
-Imports stdlib plus the already-extracted sibling domains (_shared,
-backlog, policy, runs, state) only. The quota -> state edge is acyclic
-because state.py imports nothing above _shared.
+Boundary: the OAuth cluster closed into this
+module - token extraction and ``load_claude_oauth_token``, the usage-endpoint
+fetch with its typed unauthorized error, ``run_quota_refresh_source``,
+``quota_refresh`` + ``write_quota_refresh_state``, and
+``try_acquire_quota_reservation``, which reserves under the state lock. Tests
+patch those names on their owning module through
+``tests/ai_task_loader.patch_ai_task``. Outside this module: the
+diffstat/recorder pair, the doctor and statusline checks, the waiting-quota
+lifecycle (lifecycle.py) and every quota_* CLI shell (cli.py). This module
+operates on state/run dicts passed in by the caller and never imports back
+into the CLI shell.
+
+Quota admission reserves capacity under the state lock. Keep state
+independent of quota to avoid a circular import.
 """
 
 from __future__ import annotations
@@ -653,7 +664,7 @@ def parse_quota_refresh_output(text: str) -> tuple[dict[str, Any], list[str]]:
 
 
 def compact_quota_status(status: dict[str, Any]) -> dict[str, Any]:
-    """A compact quota object for `status --json`, including unavailable reasons."""
+    """A compact quota object for `status --json --current-attempt`, including unavailable reasons."""
     return {
         "enabled": status.get("enabled", False),
         "available": status.get("available", False),
@@ -706,22 +717,6 @@ def quota_status_warnings(status: dict[str, Any]) -> list[str]:
                 f"{view.get('remaining_before_stop')}% left before reserve stop"
             )
     return lines
-
-
-# --- Claude quota auto-resume after reset -------------------------
-# When Claude is blocked by a quota reservation or a real limit message, the run is
-# a recoverable *wait* state (``waiting_quota``), not failed work. The resume time
-# is the LATEST reset among windows at/over the stop line — all blocked windows
-# must clear before a probe can succeed — or, for repos with no fresh
-# quota snapshot, parsed from the backend limit message; in both cases
-# ``resume_margin_seconds`` is added so the window is treated as usable only after
-# it has actually rolled over. ``wait-runs --resume-on-quota`` waits past that
-# time, re-derives the resume time from a fresh snapshot on each wake (a
-# still-blocked window re-arms WITHOUT consuming budget, bounded by the
-# ``resume_max_wait_seconds`` wall-clock cap), probes Claude recovery, and
-# re-launches the SAME packet in the SAME worktree (reusing the existing lease) up
-# to a bounded retry budget so it can never wake/retry forever if Claude stays
-# limited.
 
 
 # --- Claude quota auto-resume after reset -------------------------
@@ -979,16 +974,6 @@ def resume_after_is_due(resume_after: str | None) -> bool:
 # reservations. Reservations are estimates, not exact cost prediction; they are
 # released on success, failure, stop, and never taken on a dry-run.
 
-
-# --- Claude quota admission control -------------------------------
-# Reservations make parallel Claude dispatch budget-aware. Before a Claude-backed
-# run starts we reserve a pessimistic upper-bound percentage (by task Size:) under
-# the shared state lock, so concurrent `ai-task run` processes cannot consume the
-# same remaining budget. The effective budget is the *minimum* room before the
-# reserve stop line across fresh windows, after subtracting already-active
-# reservations. Reservations are estimates, not exact cost prediction; they are
-# released on success, failure, stop, and never taken on a dry-run.
-
 # A backend is gated when its quota_pool is claude: the backend named
 # claude by default, any other one only by declaring it. cursor_*, codex and devin
 # bill separate pools and are never gated by these reservations.
@@ -1104,7 +1089,7 @@ def release_quota_reservation(state: dict[str, Any], run_id: str) -> None:
 
 
 def quota_reservations_view(state: dict[str, Any]) -> dict[str, Any]:
-    """Active reservations for `status --json` (visible admission-control state)."""
+    """Active reservations for `status --json --current-attempt` (visible admission-control state)."""
     return {
         run_id: dict(reservation)
         for run_id, reservation in state.get("quota_reservations", {}).items()
@@ -1222,10 +1207,14 @@ def telemetry_quota_snapshot(status: dict[str, Any]) -> dict[str, Any]:
 
 
 def _backend_arg_value(backend: dict[str, Any], flag: str) -> str | None:
+    """First ``flag VALUE``/``flag=VALUE`` across args+extra_args (launch argv order)."""
     args = [str(arg) for arg in backend.get("args", [])]
+    args.extend(str(arg) for arg in backend.get("extra_args", []))
     for index, arg in enumerate(args):
         if arg == flag and index + 1 < len(args):
             return args[index + 1]
+        if arg.startswith(flag + "="):
+            return arg.split("=", 1)[1]
     return None
 
 
@@ -1961,9 +1950,7 @@ CLAUDE_KEYCHAIN_SERVICES = (
 )
 # ``AI_TASK_CLAUDE_OAUTH_USAGE=0`` turns the built-in claude_oauth
 # quota source off: ai-task reads no stored Claude token and never calls the
-# usage endpoint. The test suite sets it, so a test owns its quota snapshot and
-# never sees the developer's live usage (at 95% and above every Claude dispatch
-# of a test was refused as at_or_over_stop_line).
+# usage endpoint. Use this setting to isolate test snapshots from live data.
 CLAUDE_OAUTH_USAGE_ENV = "AI_TASK_CLAUDE_OAUTH_USAGE"
 
 

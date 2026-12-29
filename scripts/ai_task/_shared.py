@@ -1,4 +1,9 @@
 """Cross-domain primitives shared by ai_task package modules.
+
+Kept intentionally tiny: the CLI error primitive, the
+`.ai-task` app-dir location, and the process-liveness probe, needed across
+domain modules. This module may grow by another primitive, but anything with domain
+logic belongs in its domain module, not here.
 """
 
 from __future__ import annotations

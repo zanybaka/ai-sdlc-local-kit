@@ -13,14 +13,23 @@
 
 ## Project-specific overrides
 
-- This file (`AGENTS.md`) is the shared baseline. **Do not edit it for project-specific rules**.
-- Put project-only additions and overrides (extra skill routing, repo invariants, release rules, etc.) in `AGENTS.override.md`.
+- This file (`AGENTS.md`) is the shared baseline; do not edit it for project rules.
+- Put project-only rules in `AGENTS.override.md`.
+- Read root `AGENTS.conventions.md` when present: shared working conventions.
 - **Before acting, check for `AGENTS.override.md` in the workspace root and the current module directory; if present, read it, and it wins on conflict.** Claude Code and Cursor do not load it for you.
-- Codex loads it, but in each directory Codex takes the first file that exists out of `AGENTS.override.md` and `AGENTS.md`. So in a repository with an override Codex sees the override and never sees this file, and both share one size budget, `project_doc_max_bytes` (32768 bytes unless the Codex config raises it). A project that Codex marks untrusted gets neither file. So every `AGENTS.override.md` opens with this exact line, and an agent that sees it reads this file before acting:
+- In trusted projects Codex reads only the first of `AGENTS.override.md` and `AGENTS.md` per directory. The shared `project_doc_max_bytes` defaults to 32768. Untrusted projects get neither. Start every override with this exact instruction:
 
   Read AGENTS.md at the repository root first: it is the shared canon, and this file only adds the rules of this repository and wins on conflict.
 
   `scripts/propagate-agents.sh` in the shared rules repository reports an override without that line.
+
+## Operational maintenance comes before delivery routing
+
+An explicit reversible request to operate an existing test/dev switch or correct metadata runs directly in the current context, in every client. `.ai-task`, backlog records and in-session defaults do not create a wave. Record one short task/reason and the return path; add no workers, Product, worktree, full checkpoint or second metadata review for bookkeeping. Product behaviour, contracts, dependencies, migrations and concurrency fixes retain ordinary checks and gates.
+
+Validate configuration, active/deferred selection and unchanged assignments. Owner-deferred tests are never PASS. Do not run the app or full suite for supported configuration-only operations. Agent-selected extra checks remain editable strategy, not mandatory DoD. Maintenance is not a release/wave boundary. Keep existing release checkpoints and unrelated real failures honest and separate. Explain unsupported mechanisms or wider code changes before expanding.
+
+Resolve renamed skills from the current skill catalog. Never load a backup. Follow the shared delivery effort procedure; metadata-only work does not default to high or need another effort-selection role.
 
 ## Workflow
 
@@ -31,13 +40,36 @@
 5. Update dependent docs/tests/contracts in the same task.
 6. Split delivery into small, testable milestones.
 
+**Reassess growing complexity.** Return to the user's original goal and pause the
+affected implementation when the solution first calls for a VM, a separate OS
+account, a background service, a new permanent subsystem, or an architectural
+change. Pause also when fixing consequences of the chosen architecture adds
+dependent tasks while the original outcome remains blocked.
+
+Compare paths, including manual operation, an agreed maintenance window,
+and safe refusal with data retention where applicable. State each path's outcome,
+constraints, approximate scope, and risks. A scenario is not mandatory merely
+because it is possible or in an earlier specification. Respect existing safety
+and data-preservation requirements in every option.
+
+If the choice substantially changes the workflow or expands the work,
+show the comparison and ask the owner to choose. Continue independent work while
+waiting. Carry out previously approved decisions within their agreed boundaries;
+seek a separate decision for a substantial expansion. Record an agreed simple
+option or constraint in the specification and acceptance criteria. New tasks
+and reviews must not override it without the owner's explicit decision.
+
+Before local chat, `sdlc-implement-task`, `ai-task-maintainer` or ai-task coordination implementation, read the section “Bounded delivery and slowdown response” in `skills/ai-task-teamlead/reference.md` under the kit checkout (or `reference.md` beside the installed `ai-task-teamlead/SKILL.md`). The direct executing agent owns effort selection, risky first-attempt preparation and rework response; the teamlead owns them when coordinating workers. Small local work keeps its short path; project gates and explicit owner choices still apply.
+
+This kit covers local delivery. A separate GitHub worker pipeline would need its own runner instructions and roles. See the scope in `docs/ai-task-teamlead-sdlc.md` in the kit checkout.
+
 **Skills describe the process, owners keep the values.** Shared skills and this canon say how to work. Numbers, thresholds, screen sizes, file names of a concrete application and rules owned by a design system, a product or a host stay with their owner, and a skill refers to that owner instead of copying the value. A case write-up may quote them as evidence, in a paragraph of its own that starts with the case label.
 
 ## Command sources (Cursor slash commands)
 
 > **Cursor only.** Claude Code agents skip this section and use **Skill Routing** below instead.
 
-Cursor merges **two** locations; you do **not** need copies inside every repo.
+Cursor merges two locations; per-repo copies are unnecessary.
 
 - **Profile (shared):** `~/.cursor/commands/*` (Windows: `%USERPROFILE%\.cursor\commands\*`).
 - **Workspace (optional overrides only):** `<project root>/.cursor/commands/*`.
@@ -62,13 +94,13 @@ When you need the text of a command template, read **`~/.cursor/commands/<name>.
 
 ## Skill Routing
 
-The name of an own skill opens with its group: `sdlc-` for the local delivery cycle, `ai-task-` for the ai-task CLI, `ai-wave-` for the wave pipeline, `infra-` for hosts and project wiring, `dev-` for development helpers, `tool-` for utilities and `me-` for personal skills. Two skills keep their old names: "close-chat" and "commit-current-changes". Third-party skills keep their upstream names.
+Skill prefixes group local delivery (`sdlc-`), CLI roles (`ai-task-`) and development helpers (`dev-`). `close-chat` and `commit-current-changes` keep their old names; third-party skills keep upstream names.
 
 - Use "sdlc-prd-interview" for discovery, product framing, and PRD interviews.
 - Use "sdlc-techspec-interview" for architecture design, constraints, NFRs, and TECHSPEC authoring.
 - Use "sdlc-backlog-decompose" for decomposition into ordered tasks and "BACKLOG.md" generation.
 - Use "sdlc-implement-task" when implementing one backlog task end-to-end.
-- Use "sdlc-implement-all" when the user wants all open backlog tasks implemented in IDE-native mode (sequential subagents in the main working tree), especially without `.ai-task`. For batch **git isolation**, use "ai-task-teamlead" with `isolated_worktree_batch` / `worktrees_enabled`, not sdlc-implement-all.
+- Use "sdlc-implement-all" for sequential IDE-native delivery of all open backlog tasks in the main tree, especially without `.ai-task`. For Git isolation, use "ai-task-teamlead" with `isolated_worktree_batch` / `worktrees_enabled`. When the user asks for sequential worktrees, finish and review each task before opening the next.
 - Use "ai-task-product" for ai-task discovery, PRD/TECHSPEC shaping, backlog metadata, priorities, dependencies, DoR fixes, and task splitting before delivery.
 - Use "ai-task-teamlead" for opt-in `.ai-task` delivery in iterative waves (plan batch, run, review, next wave), status, and verdict coordination after backlog/DoR is ready. Do not use it for discovery, backlog shaping, or DoR authoring.
 - Use "ai-task-maintainer" only when designing or extending `ai-task` (CLI, policy, supervision), not for daily runs.
@@ -77,15 +109,16 @@ The name of an own skill opens with its group: `sdlc-` for the local delivery cy
 - Use "ai-task-ops" for the post-release operations stage once a delivered service is live: watch production signals (heartbeat/capacity/expiry/error-budget), triage incidents, and turn each incident or monitoring signal into a backlog task with `Source:`/`Incident:` provenance and a lessons-learned post-mortem. Not for delivery waves ("ai-task-teamlead"), discovery ("ai-task-product"), or decision retro ("ai-task-retro").
 - Use "sdlc-contract-guard" when APIs/contracts/schemas may change.
 - Use "sdlc-verify-dod" before handover to validate checks and DoD coverage.
+- Use "sdlc-closing-check" after any push to the default branch or rollout to a host, whatever started the work.
 - Use "sdlc-docs-update" after delivery to update "CHANGELOG.md", "ADR/\*.md", and task reports.
 - Use "commit-current-changes" only when the user invokes it by name or asks for the auto-commit flow, not for every request to commit.
-- Use "adr-skill" when creating or promoting an ADR (intent interview, MADR/simple templates, implementation plan, agent-readiness review). Synced from `third_party/adr-skill` via `third-party-skills.json`.
+- Use the project's ADR template when creating or promoting an ADR. The ADR skill is optional.
 - Use "sdlc-architecture-draft" for architecture-committee-ready draft generation.
 - For substantive system design depth (API shape, data stores, queues, service boundaries), route to an engineering plugin skill such as "engineering:system-design" or "engineering:architecture" when that plugin is installed; otherwise stay in "sdlc-techspec-interview" and "sdlc-architecture-draft". Either way, repo skills keep the artifact formats (`docs/techspec.md`, architecture draft, `ADR-CANDIDATE`).
-- For infra topology, image strategy, and IaC decisions, use the same "engineering:system-design" plugin skill when installed for analysis, plus "adr-skill" for the record. A dedicated Kubernetes deploy skill, where one is installed, owns that platform's deploy mechanics only.
+- For infra topology, image strategy, and IaC decisions, use the same "engineering:system-design" plugin skill when installed for analysis, and record the decision in an ADR. A dedicated Kubernetes deploy skill, where one is installed, owns that platform's deploy mechanics only.
 - Use "dev-refactoring-from-blob" for evidence-based refactoring analysis from concatenated snapshots.
 - Use "sdlc-backlog-add" to insert one implementation-ready task into "BACKLOG.md".
-- Use "sdlc-backlog-retroactive" when documenting already-shipped work: follow "sdlc-backlog-add" for task block format (retro overrides in that skill), update "CHANGELOG.md", commit docs separately from code.
+- Use "sdlc-backlog-retroactive" when documenting already-shipped work, and at the first push to the default branch of work that has no backlog task, without waiting for the owner to ask: follow "sdlc-backlog-add" for task block format (retro overrides in that skill), update "CHANGELOG.md", commit docs separately from code.
 - Use "sdlc-backlog-rotate" for backlog hygiene: archive terminal tasks (done `- [x]` and canceled `- [c]`), keep open and deferred ones in place, and refresh the id registry. In a file-per-task repo it is a file move owned by the store tool (closed task files to "backlog/archive/tasks/", index regenerated); the legacy numbered "BACKLOG-NNN.md" archive is only for a non-migrated inline repo. The trigger is the total volume of the generated "BACKLOG.md" index, because delivery readers load that index; closed task files are read only by a parser.
 - Use "dev-create-blob-script" when the user asks to create or update the local `./blob` snapshot script.
 - Use "sdlc-spec-sync" to reconcile written specs with implementation history and current code.
@@ -93,7 +126,10 @@ The name of an own skill opens with its group: `sdlc-` for the local delivery cy
 - Use "skill-deep-dive" to research a repo topic and generate a shareable architecture or onboarding deep-dive document.
 - Use "dev-python-ui" for Python UI stack selection (Streamlit, Gradio, PySide6, Django, and similar).
 - Use "dev-ui-github-link" to add a GitHub repository button or header link in desktop or web app UI (PySide6, QML, SwiftUI, AppKit, browser).
+- For new or substantially changed web UI, use the project design guidelines. Plan the whole screen first. Require independent visual review before handoff.
 - Use "ai-task-init" only when the user explicitly asks to create or enable `.ai-task` infrastructure in the current repo.
+- Use "dev-security-audit" for a deep security check by event (a new public host or service, or once a quarter): it runs gitleaks, Semgrep and OWASP ZAP baseline in Docker, separates false positives, writes a SECURITY-REVIEW.md report and files one backlog task per finding. Projects configure their own pull request and weekly scans separately. Not for a diff review (the built-in /security-review), not Python-only remediation ("py-security"). Findings of a public repository go to a private place, never to its public issues.
+- To connect an existing Git project to the shared instructions, follow SETUP_NEW_PROJECT.md in the kit checkout.
 
 ## Boundaries
 
@@ -108,24 +144,20 @@ The name of an own skill opens with its group: `sdlc-` for the local delivery cy
 
 ## What may be posted in a public repository
 
-**Write this file as if it were public.** A private repository carries it as a committed copy. A public repository gets it only as a local copy outside git, listed in `.gitignore`, so a cloud session there runs without it. Repositories connected before that rule still hold it in their git history, and a local copy can still be committed by mistake. Do not put an example in this section that the section itself forbids.
+**Write this file as if it were public.** Private projects commit it. Public projects commit the override and ignore this local file, so cloud sessions lack it. Older copies can remain public.
 
-`AGENTS.override.md` is committed in public repositories too, so it follows the same rules.
+Boundaries cover tracked files. Issues, PRs, comments, commits, verdicts and retrospectives become public immediately, even if edited later.
 
-The Boundaries rule above covers **tracked files**. This one covers **text an agent publishes**: issue bodies and comments, PR descriptions and review comments, commit messages, gate verdicts, retrospectives. In a public repository every one of those is world-readable the moment it is posted, and editing it later does not un-publish it.
-
-A public repository is usually public on purpose, and its CI may be perfectly safe. The rule limits what we volunteer alongside the work.
-
-**Decide visibility first, and fail closed.** Read it from the repository metadata (the `private` field of `GET /repos/{owner}/{repo}`, or `gh repo view --json isPrivate`). If the call fails, the field is missing, or you are working without that access, **treat the repository as public**. Unknown is never a reason to post the unrestricted form.
+**Decide visibility first, and fail closed.** Check `private` via `GET /repos/{owner}/{repo}` or `gh repo view --json isPrivate`. Without a reliable answer **treat the repository as public**.
 
 **In a public repository, keep out of the text:**
 
 - Session cost or token figures, quota percentages, model names paired with spend.
 - Host names, unit or service names, filesystem paths, and ready-made operator commands (`journalctl …`, `systemctl …`, anything a reader could run against the host).
-- Names of other repositories, unless you have confirmed that repository is public too, and names of private infrastructure generally. This rule does not get an examples list: a list of private repository names, written into a canon that is copied into every repository including the public ones, publishes exactly what it forbids. Resolve it the same way as visibility above: check, and treat unknown as private.
+- Names of other repositories unless confirmed public, and names of private infrastructure. Check visibility and treat unknown as private. Do not list private examples here.
 - Raw log excerpts, environment dumps, and stack traces that carry any of the above.
 
-**Say the cause, not the plumbing.** The rule removes detail, never honesty. An infrastructure cause is still named, generically and at the level the reader in the app repository actually needs ("the environment could not start a browser"). The detail goes where it belongs: the issue filed in the private infra repository, which is not world-readable. A verdict that hides the fact that something failed is a worse outcome than a leak, and this rule never asks for one. Where you cannot say the cause without the plumbing, say that you could not establish it.
+**Say the cause, not the plumbing.** Name infrastructure causes generically ("the environment could not start a browser"); put details in a private infra issue. Never hide a failure. If its cause cannot be stated safely, say it could not be established.
 
 ## Verification Policy
 
@@ -137,15 +169,11 @@ A public repository is usually public on purpose, and its CI may be perfectly sa
 
 ## Pushing when CI is metered
 
-Some of these repositories run CI on a metered quota: it is shared, it is spent per
-job-minute, and when it runs out CI stops for everyone until the quota resets. Before you
-push to the default branch, check whether its CI is currently red. On a red default branch
-push only the fix for what is red. Any other push buys a run that cannot pass, and it
-buries the change that broke the branch under later ones.
+Check default branch CI before pushing there, using the project helper, CI page or CLI. On red push only its fix. If unavailable, push and report the missing check.
 
-How to read that state is a per-repo detail: a helper the repository ships, the CI page,
-or the CLI the repository already uses. If there is no way to tell, push as usual and say
-in your report that you could not check.
+## Closing check
+
+Any change pushed to the default branch or rolled out to a host ends with the skill "sdlc-closing-check", whether or not a task started the work. Load it and follow it before you say the work is done.
 
 ## Contract Change Policy
 
@@ -157,7 +185,7 @@ in your report that you could not check.
 
 - Record ADR-candidate decisions in PRD/TECHSPEC when choices have long-term technical impact.
 - Use the marker format `ADR-CANDIDATE: <decision>` with short rationale and alternatives.
-- Promote ADR-candidates to ADRs at first implementation that realizes the decision. Prefer "adr-skill" for new ADRs after ADR/001; keep existing Nygard-style ADRs unless a task explicitly refreshes them.
+- Promote ADR-candidates to ADRs at first implementation that realizes the decision. Keep existing Nygard-style ADRs unless a task explicitly refreshes them.
 - Create/update an ADR when any of these are true:
   - A task chooses between materially different architecture paths (for example WebView vs native).
   - A task introduces/replaces/removes long-lived platform/framework dependencies.
@@ -199,6 +227,7 @@ in your report that you could not check.
 - [ ] Tests/checks for changed behavior are run and reported.
 - [ ] Public contracts unchanged, or consumers/tests/docs updated together.
 - [ ] Logs/diagnostics contain no secrets, PII, or sensitive content.
+- [ ] The change is shipped and checked in every host and place where it runs or is seen; a green CI run is not that proof.
 
 ## Autonomy
 
@@ -207,14 +236,21 @@ in your report that you could not check.
 
 ## Delivering an intent
 
-An intent is big work the owner states as a goal ("Намерение: ...", or an epic carried in rounds). It reaches you as an issue for the headless pipeline or as a request in a local session. Either way the owner expects a finished product and as few interruptions as possible. Every role that works on an intent follows these six rules.
+An intent is a goal ("Намерение: ..." or a rolling epic). All roles, local and headless, deliver the finished product with minimal interruptions.
 
 1. **Accept the product as its user.** Open the result and use it the way a real user or player would, then compare it with the intent text and its quality bar. Closed subtasks and green checks prove only their own parts. Placeholder graphics or sound, and a game that can be won by repeating one cheap move, count as missing work. Every gap becomes a task of the next round.
 2. **Ask only what is the owner's to decide.** When the owner would approve a choice anyway, make it yourself and say which option you took. Questions are only about taste, money, access, and public or irreversible steps, and they go out together in one message.
 3. **Never wait on a task-level decision.** Take the option the project documents name (the more conservative one when they name none), record it, and keep the work moving.
-4. **Notice stuck and slow work before the owner does.** Throughput is part of the intent. The role that sees a task standing still or a round running slower than the last one raises it and acts on it without waiting for a status question.
+4. **Act on stalls and slowdowns before the owner asks.** Throughput is part of the intent.
+
 5. **Treat every owner intervention as a defect of the system.** A nudge, a correction, a quality complaint or a status question from the owner means a mechanism missed something. An act of a helper agent outside the pipeline is the same kind of defect, for example a desktop watcher closing an orphaned pull request: the ideal is a watcher that finds nothing. The retrospective files the change that would have caught it, through the usual improvement channel, and files separately the class or check that should have seen the case, apart from its cause.
-6. **Report briefly, in the owner's language, and end with who does what.** State lives in issues and documents, so the owner can close the chat after any report. The last lines say what you do next and what, if anything, the owner has to do.
+6. **Report briefly in the owner’s language and end with who does what.** Keep state in issues and docs so the owner can close the chat.
+
+Local orchestrators preserve delegated goals, authority, approvals and user acceptance across scheduled checks. Respect explicit observation only. For systemic failures verify the target has an executor. Without one, start or resume an authorized separate session there. Link it, pass related findings for reproduction and repair, check pickup and track tests, delivery and live effect beyond backlog transfer. Request missing permission and keep the product moving in parallel. Where issue labels trigger workers, a headless worker must never apply the `ai-task` label to launch its own improvement. Local `ai-task` CLI use follows the original grant.
+
+Before acceptance, local leads apply the ai-task-teamlead platform check to each agreed or regression-specific environment on the current revision. Missing independent evidence keeps acceptance open. Never execute untrusted PR code on the owner's machine.
+
+Sign new shared-account issues and comments with a final standalone `Generated by Codex` or `Generated by Claude Code` as applicable. Preserve authorship on edits. A signature grants no authority.
 
 ## Keep This File Lean
 
@@ -241,7 +277,7 @@ When writing or editing such a text:
 - **Avoid** backticks in Markdown prose too. Use them only when they really help, for example for code, commands, paths, config keys, or exact literals.
 - **Prefer** short sentences, "and" and "or", "see" only when needed. Do not join a clause and its explanation with a dash of any kind, a hyphen included: rather than "Мы обновили кэш - это ускорило сборку", write "После обновления кэша сборка ускорилась".
 - **Use a list only for facts**: scenarios, criteria, steps. Where a paragraph will do, write a paragraph. Inside lists and tables the wording still reads like natural language. One thought is not split into nested points, and one action is not numbered as steps.
-- **Give a link readable text**: [Release notes](url), not a bare URL. Where the channel renders no markup, write the label and then the URL.
+- **Give a link readable text**: `[Release notes](url)`, not a bare URL. Where the channel renders no markup, write the label and then the URL.
 - **Let each paragraph stand on its own.** The reader understands it without opening another document, and the link only adds detail. Read the text aloud: the person who asked should follow it without a translator.
 
 Example: rather than shorthand like "Auth flow, see Architecture" with odd punctuation, use "For the auth flow, see the Architecture section" or "See Architecture for auth."

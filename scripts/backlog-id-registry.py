@@ -2,16 +2,16 @@
 """Backlog id-registry helper.
 
 Computes per-prefix task-id maxima by scanning the active ``BACKLOG.md``,
-every ``backlog/archive/BACKLOG-*.md`` file, and - in a file-per-task repo
-- the task-file names in ``backlog/tasks/`` and
-``backlog/archive/tasks/``, so new tasks never reuse an id that already exists
+every ``backlog/archive/BACKLOG-*.md`` file, and the task-file names in
+``backlog/tasks/`` and ``backlog/archive/tasks/`` of a file-per-task repo,
+so new tasks never reuse an id that already exists
 in archived (rotated-out) work. Shared by the ``sdlc-backlog-rotate`` skill and
 ``sdlc-backlog-add`` / ``sdlc-backlog-decompose`` when allocating ids.
 
 Usage (``<helper>`` is ``.ai-task/scripts/backlog-id-registry.py`` in a
 consuming repo, ``scripts/backlog-id-registry.py`` in the ai-sdlc-local-kit profile):
-    python <helper> scan [--repo PATH] [--json]
-    python <helper> update [--repo PATH] [--json] [--registry PATH] \
+    python3 <helper> [--repo PATH] scan [--json]
+    python3 <helper> [--repo PATH] update [--json] [--registry PATH] \
         [--reason TEXT]
 
 Subcommands:
@@ -37,39 +37,30 @@ from pathlib import Path
 
 TASK_ID_RE = re.compile(r"\b([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)-(\d+)\b")
 
-# A backlog task line: ``- [ ]`` / ``- [x]`` / ``- [~]`` (any indentation).
-CHECKBOX_RE = re.compile(r"^\s*-\s*\[[ xX~]\]\s+")
+# A backlog task line: ``- [ ]`` / ``- [x]`` / ``- [~]`` / ``- [c]`` (any indentation).
+CHECKBOX_RE = re.compile(r"^\s*-\s*\[[ xX~c]\]\s+")
 
 DEFAULT_REGISTRY_REL = "backlog/id-registry.toml"
 ARCHIVE_GLOB = "backlog/archive/BACKLOG-*.md"
 
 # File-per-task store dirs: the filename IS the task id
-#, so floors are derived from filenames in
+# (`backlog/tasks/PREFIX-001.md`), so floors are derived from filenames in
 # both the active and the archived task directories. Text scanning of
 # BACKLOG.md and the legacy BACKLOG-*.md archives stays, so non-migrated
 # repos keep working unchanged.
 TASK_DIR_RELS = ("backlog/tasks", "backlog/archive/tasks")
 FILENAME_ID_RE = re.compile(r"^([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)-(\d+)$")
 
-# Where this helper can live. Consuming repos get it vendored
-# under gitignored ``.ai-task/scripts/`` by ``ai-task init``;
-# only the ai-sdlc-local-kit profile checkout has it under ``scripts/``. The registry
-# TOML is tracked while the helper is not, so a header that names one fixed
-# path is wrong for every reader in the other layout.
-#
-# The profile path is probed FIRST: it is tracked wherever it
-# exists, so the header comes out the same on every checkout of a repo. With
-# the untracked vendored copy first, a profile machine that had run
-# ``ai-task init`` and one that had not wrote different headers into the
-# tracked TOML. A consuming repo has no ``scripts/backlog-id-registry.py`` and
-# lands on the vendored path either way.
+# The header prefers a helper in scripts/ whenever that file exists.
+# Otherwise it names the local bootstrap location, even in a fresh clone
+# where the operator has yet to install a helper.
 GENERATOR_RELS = (
     "scripts/backlog-id-registry.py",
     ".ai-task/scripts/backlog-id-registry.py",
 )
 VENDORED_GENERATOR_REL = GENERATOR_RELS[1]
 
-# the same floors are also stated in prose, in the `next ids:`
+# The same floors are also stated in prose, in the `next ids:`
 # line of the human-readable backlog header, and until now nothing wrote it -
 # a sentence in the ROTATION skill asked a human to, while ids are handed out
 # by sdlc-backlog-add, so the header lagged from allocation until the next
@@ -83,7 +74,10 @@ VENDORED_GENERATOR_REL = GENERATOR_RELS[1]
 # `backlog/index-skeleton.md` once a repo is on the file-per-task store, and
 # directly in BACKLOG.md while it is not.
 HEADER_RELS = ("backlog/index-skeleton.md", "BACKLOG.md")
-HEADER_IDS_RE = re.compile(r"(?P<lead>next ids:\s*)(?P<ids>[^)]*)(?P<tail>\))")
+HEADER_IDS_RE = re.compile(
+    r"(?P<lead>next ids:[ \t]*)(?P<ids>[^\r\n)]*)(?P<tail>\)|(?=\r?$))",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _id_width(num: int) -> int:
@@ -184,12 +178,11 @@ def registry_payload(repo: Path, *, reason: str | None = None) -> dict[str, obje
 
 
 def generator_rel(repo: Path) -> str:
-    """Repo-relative path of the helper a reader of this repo can actually run.
+    """Choose the path printed in a registry header.
 
-    Returns the tracked profile path when ``repo`` holds it, and the vendored
-    path otherwise - which is where ``ai-task init`` will put it, so the header
-    stays actionable even in a fresh clone where the gitignored copy is gone.
-    Whether the vendored copy exists right now is deliberately not consulted.
+    The scripts/ probe checks only file existence. The fallback names the
+    usual bootstrap path without checking whether it exists. Git tracking
+    and provenance play no role in this choice.
     """
     profile_rel = GENERATOR_RELS[0]
     if (repo / profile_rel).is_file():
@@ -204,7 +197,7 @@ def header_lines(repo: Path) -> list[str]:
         "# Backlog id registry.",
         "# Regenerated by the sdlc-backlog-rotate skill, not maintained by hand.",
         f"# Regenerate: python {rel} update",
-        '# Helper missing? It is vendored, not tracked - run "ai-task init" to restore it.',
+        '# Helper missing? Set KIT to the kit checkout and run python3 "$KIT/scripts/backlog-id-registry.py" --repo . update',
         "# Per-prefix floors across active BACKLOG.md, backlog/archive/BACKLOG-*.md,",
         "# and task-file names in backlog/tasks/ and backlog/archive/tasks/.",
         "# Never allocate a new task id with a suffix <= max_seen for its prefix.",
@@ -276,6 +269,8 @@ def rewrite_header_ids(text: str, prefixes: dict[str, object]) -> str:
     """
 
     def replace_ids(match: re.Match[str]) -> str:
+        if not TASK_ID_RE.search(match.group("ids")):
+            raise ValueError("Unsupported next ids header: no task ids")
         def replace_one(id_match: re.Match[str]) -> str:
             info = prefixes.get(id_match.group(1))
             if not isinstance(info, dict):
@@ -288,7 +283,10 @@ def rewrite_header_ids(text: str, prefixes: dict[str, object]) -> str:
             + match.group("tail")
         )
 
-    return HEADER_IDS_RE.sub(replace_ids, text, count=1)
+    result, count = HEADER_IDS_RE.subn(replace_ids, text, count=1)
+    if re.search(r"next[ \t]+ids\b", text, re.IGNORECASE) and not count:
+        raise ValueError("Unsupported next ids header; expected 'Next ids: PREFIX-001'")
+    return result
 
 
 def write_header(repo: Path, payload: dict[str, object]) -> Path | None:

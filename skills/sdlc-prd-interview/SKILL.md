@@ -1,9 +1,11 @@
 ---
 name: sdlc-prd-interview
-description: Conducts a one-question-at-a-time product discovery interview and produces a complete PRD draft with assumptions, risks, and ADR-candidate decisions. Use when creating or refining PRD artifacts from user ideas.
+description: Conducts a one-question-at-a-time product discovery interview and produces a complete PRD draft with assumptions, risks, and ADR-candidate decisions. Use when creating or refining PRD artifacts from user requests.
 ---
 
 # PRD Interview
+
+Keep the interview in this chat. For delegated Codex work use the [discovery and PRD setting](../ai-task-teamlead/reference.md#codex-model-and-effort-by-stage).
 
 ## Goal
 
@@ -77,7 +79,7 @@ Create or update `docs/prd.md` (or `PRD.md` if that is the project convention) w
 - Goals, non-goals, and scope boundaries.
 - Functional requirements and success metrics.
 - Constraints, assumptions, risks, and open questions.
-- **Measurement plan** — for each success metric: its data source or the event to instrument, and a check-back date. Missing instrumentation becomes ordinary backlog tasks via the decomposer; the check-back review is routed through the product skill (metrics-review).
+- **Measurement plan** — for each success metric: its data source or the event to instrument, and a check-back date. Missing instrumentation becomes ordinary backlog tasks via the decomposer; the check-back review is routed through the product plugin skill (metrics-review) when it is installed; otherwise the owner reads the metric at the check-back date.
 - `ADR-CANDIDATE` entries when applicable.
 
 ## Quality Gate Before Handoff

@@ -1,26 +1,49 @@
 #!/usr/bin/env python3
 """Worktree apply preflight overlap analyzer.
 
-Inspects changed file overlap across git worktrees, warns on high-conflict
-zones, and recommends apply mode (immediate or deferred).
+Inspects uncommitted path overlap across Git worktrees, warns on high-conflict
+zones, and recommends apply mode (immediate or deferred). Any shared file makes
+the recommendation immediate; a shared control file is also named as high risk.
+Order is alphabetical by task ID or path. Check dependencies and committed
+changes separately. Task IDs use the prefixes of the repository
+(``backlog/id-registry.toml``, see ``ai_task/id_prefixes.py``).
 
 Usage:
-    python scripts/worktree-preflight.py [--repo PATH] [--json]
+    python3 scripts/worktree-preflight.py [--repo PATH] [--json]
 
 Exit codes:
-    0  No overlap or only low-risk overlap — deferred apply may be safe
-    1  High-risk overlap detected — immediate apply recommended
-    2  Error (not a git repo, worktrees not accessible, etc.)
+    0  No uncommitted overlap observed, including when nothing could be compared
+    1  Overlap detected, high-risk or not — immediate apply recommended
+    2  Invalid repository or arguments. Missing worktrees can be skipped.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
+import importlib.util
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _load_id_prefixes():
+    """Load ``ai_task/id_prefixes.py`` by path: it needs no ``ai_task`` package import."""
+    path = Path(__file__).resolve().parent / "ai_task" / "id_prefixes.py"
+    spec = importlib.util.spec_from_file_location("ai_task_id_prefixes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+id_prefixes = _load_id_prefixes()
+
+# The pattern used when a caller passes none: it matches nothing, because without the
+# repository's prefixes a token such as ``UTF-8`` in a branch name is not a task id.
+# ``main`` passes the pattern of the repository it inspects.
+TASK_ID_RE = id_prefixes.NEVER_MATCHES
 
 HIGH_RISK_PATTERNS = [
     "BACKLOG.md",
@@ -97,8 +120,17 @@ def changed_files_in_worktree(wt_path: Path) -> set[str]:
     return files
 
 
-def extract_task_id_from_branch(branch: str) -> str | None:
-    m = re.search(r"(TASKRUN-\d+|SKILL-\d+|RETRO-CMD-\d+)", branch, re.IGNORECASE)
+@functools.cache
+def _ignore_case(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """The same pattern with IGNORECASE, compiled once: branch names are lower case."""
+    return re.compile(pattern.pattern, pattern.flags | re.IGNORECASE)
+
+
+def extract_task_id_from_branch(
+    branch: str, id_re: re.Pattern[str] = TASK_ID_RE
+) -> str | None:
+    """Task id named in a branch."""
+    m = _ignore_case(id_re).search(branch)
     return m.group(0).upper() if m else None
 
 
@@ -143,17 +175,21 @@ def recommend_apply_mode(analysis: dict) -> tuple[str, str]:
         return "immediate", f"high-risk overlap in shared control files: {files}{suffix}"
     if analysis["has_any_overlap"]:
         return "immediate", "file overlap detected across worktrees — safer to apply sequentially"
-    return "deferred", "no file overlap detected — worktrees are disjoint"
+    return "deferred", "no uncommitted overlap observed. Check committed changes separately"
 
 
-def suggest_apply_order(worktrees: list[dict], changed: dict[str, set[str]]) -> list[str]:
-    """Return worktree paths in recommended apply order (task-id alphabetical as proxy for deps)."""
+def suggest_apply_order(
+    worktrees: list[dict],
+    changed: dict[str, set[str]],
+    id_re: re.Pattern[str] = TASK_ID_RE,
+) -> list[str]:
+    """Sort by task ID or path without reading dependencies."""
     items = []
     for wt in worktrees:
         path = wt["path"]
         if path not in changed:
             continue
-        task_id = extract_task_id_from_branch(wt.get("branch", ""))
+        task_id = extract_task_id_from_branch(wt.get("branch", ""), id_re)
         items.append((task_id or path, path))
     items.sort(key=lambda x: x[0])
     return [p for _, p in items]
@@ -161,7 +197,7 @@ def suggest_apply_order(worktrees: list[dict], changed: dict[str, set[str]]) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Preflight worktree overlap analyzer — recommends immediate or deferred apply mode"
+        description="Compare uncommitted paths only. Check committed changes and dependencies separately."
     )
     parser.add_argument("--repo", default=".", help="Repository root (default: current directory)")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
@@ -205,16 +241,17 @@ def main(argv: list[str] | None = None) -> int:
             changed[wt["path"]] = files
 
     if not changed:
-        msg = "no changed files found in any worktree"
+        msg = "no uncommitted paths observed. Check committed changes separately"
         if args.json:
             print(json.dumps({"recommendation": "deferred", "reason": msg, "worktrees": []}))
         else:
-            print(f"OK: {msg} — deferred apply is safe.")
+            print(f"OK: {msg}.")
         return 0
 
     analysis = overlap_analysis(worktrees, changed)
     mode, reason = recommend_apply_mode(analysis)
-    apply_order = suggest_apply_order(worktrees, changed)
+    id_re = id_prefixes.task_id_pattern(repo)
+    apply_order = suggest_apply_order(worktrees, changed, id_re)
 
     if args.json:
         print(
@@ -247,15 +284,15 @@ def main(argv: list[str] | None = None) -> int:
             for f in ov["high_risk_files"]:
                 print(f"    ! {f}  [{CONTROL_FILE_LABEL}]")
     else:
-        print("No file overlap between worktrees.")
+        print("No uncommitted overlap observed.")
 
     print()
     print(f"RECOMMENDATION: {mode.upper()} apply — {reason}")
     print()
-    print("Suggested apply order:")
+    print("Alphabetical by task ID or path (check dependencies separately):")
     for i, path in enumerate(apply_order, 1):
         branch = next((w.get("branch", "") for w in worktrees if w["path"] == path), "")
-        task_id = extract_task_id_from_branch(branch) or Path(path).name
+        task_id = extract_task_id_from_branch(branch, id_re) or Path(path).name
         print(f"  {i}. {task_id}  ({path})")
 
     return 1 if mode == "immediate" else 0

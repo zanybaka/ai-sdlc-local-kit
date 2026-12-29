@@ -1,22 +1,24 @@
 """Scheduling domain for the ai-task CLI.
 
-Standalone by design: imports only the stdlib, ai_task._shared, and Task
-from ai_task.backlog - no subprocess, no state.json, no run/quota imports.
+Task selection can consult the active project through runtime_state
+and inplace_access when checking eligibility.
 State reaches eligible_tasks/prune_stale_leases as a plain dict argument
 (the caller loads and saves it), policy reaches every function as a plain
 dict, and predict_task_files receives tracked files and git history as
-arguments - the git-running providers (git_tracked_files,
-git_recent_commit_files, enrich_signals_with_predictions) stay in the
-entrypoint. If a future mover function drags in run lifecycle or journal
-helpers (acquire_task_lease does - it stamps operator identity and
-timestamps for state.json), that is a sign it belongs to a later Phase 35
-slice, not here.
+arguments. Only wave_capacity samples free space, without scanning files.
+The git-running providers (git_tracked_files,
+git_recent_commit_files, enrich_signals_with_predictions) live in runs.py.
+If a function drags in run lifecycle or journal helpers (acquire_task_lease
+does - it stamps operator identity and timestamps for state.json), it
+belongs in lifecycle.py, not here.
 """
 
 from __future__ import annotations
 
 import re
+import shutil
 import sys
+from pathlib import Path
 from typing import Any
 
 from ai_task._shared import pid_alive
@@ -46,6 +48,18 @@ def prune_stale_leases(state: dict[str, Any]) -> None:
             # An in-session run has no pid while the teamlead's subagent works;
             # it holds the task until worker-done or the timeout reaps it.
             if run.get("in_session"):
+                continue
+            # A live synchronous controller (`run --wait`, quota resume, native
+            # continuation) owns the attempt across its startup, fallback and
+            # finalization intervals, when the backend pid is not yet published
+            # or already dead. Each owner key is checked on its
+            # own so a stale dead owner cannot mask a live one; a dead owner
+            # falls through to the backend pid and ordinary orphan recovery.
+            owners = (
+                run.get("sync_controller_pid"),
+                run.get("native_resume_controller_pid"),
+            )
+            if any(isinstance(owner, int) and pid_alive(owner) for owner in owners):
                 continue
             pid = run.get("pid")
             if isinstance(pid, int) and pid_alive(pid):
@@ -118,13 +132,69 @@ def done_dependency_ids(
     scheduler parses the active store only, so without those ids a dependency
     on archived work blocks its dependent forever. Callers that
     have the repo root pass archived_done_ids(root) from ai_task.backlog; this
-    module stays free of filesystem reads, the same way state and policy
+    function stays free of filesystem reads, the same way state and policy
     arrive as plain arguments. An id nobody has filed is in neither set, so a
     typo still blocks and is still reported.
     """
     return {task.id for task in tasks if task.status == "x"} | set(
         extra_done_ids or ()
     )
+
+
+def delivery_dependencies(tasks: list[Task], state: dict[str, Any], archived: set[str] | None) -> set[str]:
+    """A worker may close its card before the lead accepts the integrated commit."""
+    done = done_dependency_ids(tasks, archived)
+    # Issuance revisions, not run ids or dict order, define the latest
+    # attempt. A later dry run neither opens nor blocks a dependency.
+    latest: dict[str, tuple[int, bool]] = {}
+    for run in state.get("runs", {}).values():
+        task = run.get("task_id")
+        if task not in done or not run.get("transition_id") or run.get("status") == "dry_run":
+            continue
+        revision = run.get("revision")
+        if type(revision) is not int or revision < 1:
+            done.discard(task)
+            continue
+        previous = latest.get(task)
+        if previous is not None and revision < previous[0]:
+            continue
+        accepted = (run.get("status") == "done" and run.get("verdict") == "approve"
+                    and (bool(run.get("accepted_revision"))
+                         or run.get("accepted_issuance") == run["transition_id"]))
+        latest[task] = revision, accepted and (previous is None or revision > previous[0])
+    return done - {task for task, (_, accepted) in latest.items() if not accepted}
+
+
+def unfinished_worker_check_count(run: dict[str, Any]) -> int:
+    """Count the evidence itself. Historical runs can lack session metadata."""
+    return sum(
+        item.get("kind") == "worker-check" and not item.get("finished_at")
+        for item in run.get("delivery_events", {}).values()
+    )
+
+
+def unfinished_worker_check(run: dict[str, Any]) -> bool:
+    """Only in-session checks affect scheduling and handoff."""
+    return bool(run.get("in_session")) and unfinished_worker_check_count(run) > 0
+
+
+def worker_ownership_hold(state: dict[str, Any], task_id: str) -> str | None:
+    """A later attempt can own the lease while a prior worker is still active."""
+    for rid, prior in state.get("runs", {}).items():
+        if prior.get("task_id") != task_id:
+            continue
+        if unfinished_worker_check(prior):
+            return f"unfinished worker check on {rid}, confirm the check stopped before recording its finish"
+        if prior.get("worker_ownership_pending"):
+            return f"resolve late worker activity on {rid} before issuing {task_id}"
+    return None
+
+
+def blocks_new_attempt(run: dict[str, Any]) -> bool:
+    """A missing PID releases a lease, never the right to retry uncertain work."""
+    return bool(run.get("worker_ownership_pending")) or unfinished_worker_check(run) or run.get("status") in {
+        "prepared", "running", "paused", "needs_review", "fixing", "waiting_quota", "needs_recovery",
+    }
 
 
 def eligible_tasks(
@@ -136,13 +206,14 @@ def eligible_tasks(
     autonomous: bool = False,
     extra_done_ids: set[str] | None = None,
 ) -> list[Task]:
+    from ai_task import inplace_access, runtime_state
+
     prune_stale_leases(state)
-    done_ids = done_dependency_ids(tasks, extra_done_ids)
+    done_ids = delivery_dependencies(tasks, state, extra_done_ids)
     active_ids = {
         run.get("task_id")
         for run in state.get("runs", {}).values()
-        if run.get("status")
-        in {"running", "paused", "needs_review", "fixing", "waiting_quota"}
+        if blocks_new_attempt(run)
     }
     selected: list[Task] = []
     for task in tasks:
@@ -155,9 +226,12 @@ def eligible_tasks(
         if any(dep not in done_ids for dep in task.depends_on):
             continue
         selected.append(task)
-    return sorted(
-        selected, key=lambda task: (priority_rank(policy, task.priority), task.index)
-    )
+    # Ordinary delivery, parallel planning and routing previews share the
+    # same projection. Legacy attempts never enter the mutable run set.
+    project = runtime_state.current()
+    if project and project.generation == 2:
+        selected = inplace_access.available(selected, inplace_access.inspect(project, planning=True), project)
+    return sorted(selected, key=lambda task: (priority_rank(policy, task.priority), task.index))
 
 def open_tasks_execution_order(
     tasks: list[Task],
@@ -196,7 +270,7 @@ def blocked_by_dependencies(
     *,
     extra_done_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    done_ids = done_dependency_ids(tasks, extra_done_ids)
+    done_ids = delivery_dependencies(tasks, state, extra_done_ids)
     blocked: list[dict[str, Any]] = []
     for task in tasks:
         if not task.is_open:
@@ -280,7 +354,7 @@ def extract_path_tokens(text: str) -> set[str]:
     return tokens
 
 # Collision-aware file prediction. CamelCase identifiers in task
-# text (CommandCard, RoleCrossCut) usually name components whose files the task
+# text (InvoiceTable, SidebarMenu) usually name components whose files the task
 # will touch even when no explicit path is written.
 COMPONENT_HINT_RE = re.compile(r"\b[A-Z][A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*\b")
 COMPONENT_HINT_MIN_LEN = 5
@@ -312,7 +386,7 @@ def task_block_body(task: Task) -> str:
 
 
 def extract_component_hints(text: str) -> set[str]:
-    """CamelCase component names mentioned in task text (e.g. CommandCard)."""
+    """CamelCase component names mentioned in task text (e.g. InvoiceTable)."""
     hints: set[str] = set()
     for match in COMPONENT_HINT_RE.finditer(text):
         word = match.group(0)
@@ -665,6 +739,56 @@ def build_parallel_waves(
 
 
 # --- Wave batch sizing ---
+
+
+def wave_active(state: dict[str, Any]) -> int:
+    """Budget each live run once, even when it also owns a task lease."""
+    accepted = state.get("lifecycle_acceptances", {})
+    return sum(
+        run.get("status") in ("running", "paused", "waiting_quota")
+        or (run.get("status") == "prepared" and run_id not in accepted)
+        for run_id, run in state.get("runs", {}).items()
+    )
+
+
+def wave_capacity(
+    root: Path, policy: dict[str, Any], requested: int, *, active: int = 0,
+) -> dict[str, int | str | None]:
+    """Limit new starts by free space after reserving a full estimate for each active run.
+
+    An unknown estimate leaves the requested width unchanged unless the reserve
+    is already exhausted. A configured budget requires a successful measurement.
+    """
+    if any(type(n) is not int or n < 0 for n in (requested, active)):
+        raise ValueError("requested and active must be nonnegative integers")
+    storage = policy.get("storage", {})
+    if not isinstance(storage, dict):
+        raise TypeError("storage must be a table")
+    cost = storage.get("wave_task_bytes")
+    if "wave_task_bytes" in storage and (type(cost) is not int or cost <= 0):
+        raise ValueError("storage.wave_task_bytes must be a positive integer")
+    reserve = storage.get("wave_reserve_bytes", 0 if cost is not None else None)
+    if "wave_reserve_bytes" in storage and (type(reserve) is not int or reserve < 0):
+        raise ValueError("storage.wave_reserve_bytes must be a nonnegative integer")
+
+    try:
+        free = shutil.disk_usage(root).free
+    except OSError:
+        free = None
+
+    status, allowed = "unknown", requested
+    if free is None:
+        if reserve is not None:
+            status, allowed = "blocked", 0
+    elif requested and free <= (reserve or 0):
+        status, allowed = "blocked", 0
+    elif cost is not None:
+        allowed = min(requested, max(0, (free - reserve) // cost - active))
+        status = "fits" if allowed == requested else "reduced" if allowed else "blocked"
+    return {
+        "free_bytes": free, "reserve_bytes": reserve, "per_task_bytes": cost,
+        "requested": requested, "active": active, "allowed": allowed, "status": status,
+    }
 
 
 def resolve_wave_batch_size(

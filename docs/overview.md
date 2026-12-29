@@ -1,158 +1,216 @@
-# Overview
+# Deliver a change with the local kit
 
-This kit turns one developer and a few LLM coding agents (Claude Code, Codex,
-Cursor) into a delivery process you can repeat: roles with clear boundaries, a
-backlog kept in git with one file per task, machine gates before and after each
-change, quota control, and a feedback loop where the decisions of one batch feed
-improvement tasks for the next. The goal is to deliver a batch of tasks without
-watching every step. A person is needed only at the escalation points the rules
-name.
+Suppose a user wants a CSV export of completed tasks. Start in the project
+checkout after [installing the kit](../SETUP.md) and
+[connecting the project](../SETUP_NEW_PROJECT.md). Keep the same acceptance
+example as you move between sessions.
 
-The rest of this page shows how the parts fit. Each section links to the
-reference doc that owns the details.
+## Agree on the result
 
-## Words used below
+1. Ask [sdlc-prd-interview](../skills/sdlc-prd-interview/SKILL.md) to record
+   who needs the export, which tasks count and what stays out of scope in
+   `docs/prd.md`. Agree on a concrete check. Given one open task and one
+   completed task titled "Tea, milk", the reader should see just the completed
+   task and its entire title in one cell.
+2. Ask [sdlc-techspec-interview](../skills/sdlc-techspec-interview/SKILL.md)
+   to write `docs/techspec.md`. Decide where filtering belongs, which columns
+   to emit, how to handle an empty result and how to test the command.
+3. Use [sdlc-backlog-decompose](../skills/sdlc-backlog-decompose/SKILL.md)
+   for the initial backlog and [sdlc-backlog-add](../skills/sdlc-backlog-add/SKILL.md)
+   for later requests. Have [ai-task-product](../skills/ai-task-product/SKILL.md)
+   check priorities, dependencies and verification profiles before managed work.
 
-- **DoR** (Definition of Ready): a task is described well enough to start;
-  `ai-task dor` checks it.
-- **Run**: one attempt to deliver one task, recorded under `.ai-task/` of the
-  repository. **Worktree**: a separate git working copy for one run. **Lease**: a
-  mark that one run has taken the task. **Task packet**: the task text and the
-  rules a worker gets instead of the whole backlog.
-- **Verify** runs deterministic checks (lint, tests), **review** looks for bugs
-  in the diff, and the **verdict** is the teamlead's decision on a run: approve,
-  rework, split, defer or escalate.
-- **Wave**: one pass over a batch of tasks, from the DoR check to the release.
-- **Headless worker**: an agent CLI started as its own process (`claude -p`,
-  `codex exec`), without an interactive session.
+## Write a task someone else can finish
 
-## One clone, every project
+For a Python project with the `python-quick` lint profile, the first
+[task block](ai-task-backlog-contract.md) could look like this.
 
-You clone the kit once and link it into the profile folders of your agents.
-A skill edited in the clone works from the next session in every project, with
-no install step.
-
-```mermaid
-flowchart LR
-  K["kit clone"] -->|"skills/, hooks/, context/"| C["~/.claude"]
-  K -->|"skills, cursor-commands/"| U["~/.cursor"]
-  K -->|"one link per skill"| A["~/.agents/skills<br/>(read by Codex)"]
-  K -->|"AGENTS.md copied in"| P["each project"]
-  T["third-party packs<br/>third-party-skills.json"] -->|"sync script"| K
+```md
+- [ ] CSV-001 Serialize completed tasks
+Task Context
+Use the standard CSV library. Keep input order and write id and title.
+Task DOD
+Read the output back with a CSV reader. Check a comma in the title,
+an open task omitted from the output and headers alone for empty input.
+Run python3 -m unittest discover and the project lint check.
+Priority: P2
+Size: S
+Depends on:
+Agent: auto
+Docs: docs/techspec.md
+Verify: python-quick
 ```
 
-[SETUP.md](../SETUP.md) gives the link steps. A project gets the shared rules
-file `AGENTS.md` (see [SETUP_NEW_PROJECT.md](../SETUP_NEW_PROJECT.md)), and an
-optional `AGENTS.override.md` next to it holds the rules of that project only.
+Add CSV-002 for the command and its end-to-end check with
+`Depends on: CSV-001`. The scheduler waits for CSV-001 to close. The lint
+profile checks lint only. Run the unit tests separately. Pick a
+[verification profile](ai-task-verify.md) that fits your project.
 
-## Skills by group
+For a generated v1 backlog, [refresh the index and CI guard together](ai-task-backlog-contract.md#the-generated-index-root-backlogmd) before writing new tasks. Review any local changes first. Keep using the current kit while a project has older vendored tools.
 
-The name of a skill opens with its group:
+For a new inline backlog, start with task blocks under a phase heading in `BACKLOG.md`.
 
-| Prefix | What the skills do |
-|--------|--------------------|
-| `sdlc-` | the local delivery cycle without the CLI: PRD and TECHSPEC interviews, backlog decomposition and upkeep, one task or all tasks end to end, DoD check, docs update, spec sync |
-| `ai-task-` | the roles that drive the `ai-task` CLI: product, teamlead, reviewer, retro, ops, maintainer, init |
-| `dev-` | development helpers: Python UI choice, PySide, app icons, GitHub link buttons, refactoring from a code snapshot, a security audit |
+If the project has a file per task, set `KIT` to the absolute kit path and
+work from the project root. For each new task, choose an unused ID from the
+[registry](ai-task-backlog-contract.md) and run
+`python3 "$KIT/scripts/backlog-store.py" --repo . add --help` for the required
+arguments. Use `add` to create the file, update the registry and rebuild the
+index. Use the actual first ID in the second task’s `--depends-on` argument.
 
-Two skills keep plain names: `close-chat` checks that a session left nothing
-behind, and `commit-current-changes` makes one commit on request. Third-party
-skills keep the names of their upstream packs, see
-[external-skills.md](external-skills.md). How to write a skill of your own:
-[skill-authoring.md](skill-authoring.md).
+To change an **existing** task, edit its file in `backlog/tasks/` and run
+these commands. They also work without a runtime.
 
-## The delivery cycle
-
-```mermaid
-flowchart LR
-  P["ai-task-product<br/>PRD, TECHSPEC,<br/>decomposition, DoR"] --> B["backlog/tasks/ID.md<br/>index BACKLOG.md"]
-  B --> T["ai-task-teamlead<br/>waves, backend pin"]
-  T --> R["run<br/>verify, review, verdict"]
-  R --> REL["release<br/>commit, task closed,<br/>CHANGELOG"]
-  REL --> OPS["ai-task-ops<br/>signals, incidents"]
-  OPS -->|"incident task"| B
-  OPS --> RT["ai-task-retro<br/>decision analytics"]
-  RT -->|"improvement tasks"| P
+```sh
+python3 "$KIT/scripts/backlog-store.py" --repo . regenerate
+python3 "$KIT/scripts/backlog-store.py" --repo . check
 ```
 
-The same discipline holds without the CLI: the `sdlc-` skills take a task from
-`BACKLOG.md` through implementation, checks and docs in one session.
+## Work without a runtime
 
-| Role (skill) | Owns | Why it is separate |
-|--------------|------|--------------------|
-| `ai-task-product` | PRD and TECHSPEC interviews, decomposition, DoR, priorities, backlog metadata | product questions get settled before delivery starts, and the teamlead does not edit another role's metadata |
-| `ai-task-teamlead` | delivery waves: plan, dispatch, verify, review, verdict, release; picks the worker and pins it for the wave | delivery has its own quotas, worktrees and gates, and a hard DoR block at the entry |
-| `ai-task-reviewer` | three review passes chosen by the stack, `review-findings.md`, handing back the verdict | bug finding in a fresh context, apart from the author |
-| `ai-task-retro` | a decision retrospective after a batch: analytics, lessons, improvement tasks | the feedback loop needs an owner, or lessons stay in logs |
-| `ai-task-ops` | a live service after release: signals, incident triage, an incident becomes a backlog task with its source | production experience comes back into the backlog with a priority |
-| `ai-task-maintainer` | the CLI code and its default policy | changing the tool is a different job from delivering tasks with it |
+Run `ai-task backlog-order --json` to see the order including dependent
+tasks. Check readiness separately. Start CSV-002 only after CSV-001 passes.
+Choose [sdlc-implement-task](../skills/sdlc-implement-task/SKILL.md) for one
+task or [sdlc-implement-all](../skills/sdlc-implement-all/SKILL.md) for all
+open tasks in sequence. The second skill uses a fresh agent context per
+task in the same checkout. Keep one writer active at a time.
 
-The operator guide [ai-task-teamlead-sdlc.md](ai-task-teamlead-sdlc.md) walks
-through a wave step by step, and [ai-task-delivery-waves.md](ai-task-delivery-waves.md)
-describes how waves are planned.
+Give each session the card, project rules and relevant specs. Ask for the
+changed files, test results and remaining risks. Before accepting the export,
+run the command and read its CSV with the agreed example. For independent
+review give a fresh session the requirements and diff. Return a failed case
+to the implementer and check the fix. Record the outcome under `Progress:`
+and update the changelog. This path needs no `.ai-task/` directory.
 
-## One run of the CLI
+## Check the platform
 
-`ai-task` is a Python CLI built on the standard library only. A repository opts
-in with `ai-task init`; a repository without `.ai-task/` keeps using the skills
-and the backlog without it.
+Use Python 3.11 or newer for the CLI. For managed worktrees use Git with
+reflogs and `git show-ref --exists`. Use a local filesystem with POSIX
+ownership and permissions. On macOS the project journal needs APFS.
+The PowerShell setup scripts do not provide the ownership checks needed
+for the v2 runtime on native Windows. Use the manual workflow there.
 
-```mermaid
-sequenceDiagram
-  participant TL as Teamlead
-  participant CLI as ai-task
-  participant W as Worker
-  TL->>CLI: dor, plan
-  CLI-->>TL: ready tasks, batch without file overlap
-  TL->>CLI: run TASK
-  CLI->>CLI: lease, worktree, quota reservation
-  CLI->>W: task packet
-  W-->>CLI: commits and a report
-  TL->>CLI: verify
-  CLI-->>TL: checks green
-  TL->>CLI: review
-  CLI-->>TL: review-findings.md
-  TL->>CLI: verdict approve
-  TL->>TL: release: merge, close the task, CHANGELOG
+Legacy migration and maintenance that checks open files on a Mac require
+macOS. Linux users should keep existing legacy data intact. Check the
+[platform and storage conditions](ai-task.md#resource-journal-rollout)
+for each operation. Provider logins, permissions and costs depend on
+your [worker choice](vendor-contract.md).
+
+## Coordinate workers in separate checkouts
+
+Run `ai-task lifecycle status` in the primary Git checkout. Only initialize
+a new project with `ai-task init` if you want managed delivery. An untouched
+project can report `legacy` with an empty project ID. Check for existing
+state with `ai-task self-test` and inspect any runtime files first. For an
+existing legacy runtime read the [migration procedure](ai-task.md#manual-migration-during-guaranteed-downtime).
+There is no reverse conversion command. Keep every copy during a hold.
+
+Ask [ai-task-teamlead](../skills/ai-task-teamlead/SKILL.md) to check readiness
+and [plan a wave](ai-task-delivery-waves.md). A wave groups tasks for delivery.
+Start with just CSV-001. For larger batches check dependencies, file overlap
+and available capacity before starting any parallel work.
+
+```sh
+ai-task dor --task-id CSV-001
+ai-task plan --strict --json --batch 1
 ```
 
-A worker runs in one of two modes, and the teamlead always names which:
+Choose the executor explicitly. A headless backend starts a provider
+process. An [in-session backend](ai-task.md#in-session-executor) prepares
+the checkout and task packet. The teamlead launches a fresh agent for
+each task. For Codex set `MODEL` to an available model and choose a fresh run ID for each attempt.
 
-- **headless**: the CLI starts `claude -p`, `codex exec`, Cursor or Devin as its
-  own process inside the worktree, with a sandbox and a write boundary;
-- **in session**: a fresh subagent of the teamlead session does the work, and
-  `ai-task worker-done` records its answer; the CLI still takes the lease, makes
-  the worktree and reserves quota.
+```sh
+RUN=csv-001-a
+ai-task run CSV-001 --run-id "$RUN" --backend codex_subagent \
+  --codex-model "$MODEL" --codex-effort medium --no-provider-probes
+```
 
-Claude Code and Codex are equal here: each can be the teamlead or the worker.
-When neither the project nor the owner picks a worker, the CLI takes one from
-the same vendor as the teamlead. Full reference: [ai-task.md](ai-task.md).
+Confirm the run ID and packet. Record `ai-task worker-event "$RUN" launch`
+just before dispatch. Give the worker its packet and checkout, using the same
+model and effort. Confirm actual work. While checks continue use
+`ai-task worker-event "$RUN" progress`. Record `ai-task worker-event "$RUN" result`
+when the final answer arrives. On success, save the worker's final answer
+in a UTF-8 file outside the checkout. Set `REPORT` to the absolute path of
+that file and run
+`ai-task worker-done "$RUN" --outcome success --final-file "$REPORT"`.
+Add `--agent-id` for a known Claude agent.
+For a task failure use `--outcome failure` with a short, safe cause in `--note`.
 
-## Mechanisms and what each is for
+If the worker stopped with incomplete work, preserve the draft and use
+`ai-task worker-done "$RUN" --outcome partial --worker-stopped`.
+Only for an explicit provider limit that stopped the worker, use
+`ai-task worker-done "$RUN" --outcome limited --worker-stopped --limit-signal rate_limit`
+or choose `quota_exhausted` for exhausted quota. Omit metadata and report text.
+Check [recovery and late activity](ai-task.md#in-session-executor) before retrying.
+Only success proceeds to Verify.
 
-| Mechanism | What it does | Why |
-|-----------|--------------|-----|
-| Backlog contract and DoR | one file per task with `Priority`, `Size`, `Depends on`, `Agent`, `Verify`; a generated index; `ai-task dor` blocks a task that is not ready ([ai-task-backlog-contract.md](ai-task-backlog-contract.md)) | a worker gets only its task, a vague task fails before it burns quota, and parallel sessions never edit one file |
-| Backend pin | `ai-task pin <backend>` keeps one worker vendor for the whole wave; neither a limit nor quota switches vendor silently | vendors charge and code differently, so a switch is a decision, not a fallback |
-| Quota supervision | a snapshot of the 5-hour and 7-day windows, a reserve stop line, reservations by `Size:`, admission control, `waiting_quota` with resume | a headless wave neither burns the window to zero nor dies on a limit: a quota block means waiting, not failure |
-| Verify gates | command profiles (`ruff`, `pytest`, `npm run lint` and others); review is refused until verify is green ([ai-task-verify.md](ai-task-verify.md)) | deterministic checks come before an AI review |
-| Review registry | maps a stack to the review skills and reports `ok`, `partial` or `none-detected` ([ai-task-review-registry.md](ai-task-review-registry.md)) | review depth follows the stack, and the registry checks that the named skill is installed |
-| Explicit verdicts | approve, rework, split, defer or escalate, each with its next command | no run ends without a decision and an owner |
-| Worktrees and batch planning | parallel tasks run in separate working copies, and the planner packs a batch so tasks do not touch the same files | two tasks in the same files without isolation give a broken merge, and the planner sees that before the start |
-| Decision journal | `.ai-task/decisions.jsonl`, anomaly stubs, `decision analytics` with targets and recurrence ([ai-task-decisions.md](ai-task-decisions.md)) | the teamlead's decisions become measurable, and the retro works from data |
-| One owner per rule | each rule has one normative copy, and other files link to it ([ai-task.md](ai-task.md)) | a rule copied into several files drifts |
+The separate [manual handoff](ai-task.md#accepting-a-local-v2-commit)
+with `--issue-only` starts no agent and requires verification in the issued
+checkout. It cannot use the managed run verification below.
 
-## Trust and safety
+## Check and accept the same commit
 
-Task text is input that the agents execute, so a task block can carry a prompt
-injection, and a third-party skill is code from someone else.
-[threat-model.md](threat-model.md) lists the actors, the trust boundaries of each
-worker and the controls. [vendor-contract.md](vendor-contract.md) lists the
-behaviors of Claude Code, Codex, Cursor and Devin that the CLI relies on, and how
-each one is checked.
+For the managed run, the worker leaves the changes for the teamlead to
+commit. Set `WORKTREE` to the assigned checkout from the run record. The
+teamlead inspects the diff and untracked files there, checks the CSV-001
+status, progress and changelog, regenerates the index if present and stages
+only the reviewed task files. Then prepare the candidate and test it.
 
-## Slides
+```sh
+git -C "$WORKTREE" diff --cached
+git -C "$WORKTREE" commit -m "CSV-001 Serialize completed tasks"
+SHA=$(git -C "$WORKTREE" rev-parse HEAD)
+(cd "$WORKTREE" && python3 -m unittest discover)
+git -C "$WORKTREE" status --short
+```
 
-`ai-sdlc-overview.build.js` in this folder is a short deck about the approach,
-in Russian, with no ties to a particular project. `scripts/build-decks.sh`
-builds it into a `.pptx` and a `.pdf`; it needs Node.js and LibreOffice.
+Stop on any failure, zero discovered tests, missing CSV cases or a dirty
+checkout. Attach the unit test command, count and result for `$SHA` to the
+review separately from the `python-quick` lint report. Return to the primary
+checkout for the managed commands.
+
+1. Run `ai-task verify --run-id "$RUN"`. If the profile has no verification
+   commands, including `none`, stop. Choose a relevant configured profile and
+   rerun `ai-task verify --run-id "$RUN" --profile PROFILE` with its name.
+   Check `ai-task verify-receipt --run-id "$RUN" --json --schema-version 2`.
+   Require `status` equal to `passed` and `revision` equal to `$SHA`.
+   Exit code 0 alone can mean the receipt is unavailable.
+   Prepare a fresh packet with `ai-task review "$RUN"`. Have a fresh [reviewer](../skills/ai-task-reviewer/SKILL.md)
+   compare the actual change and test evidence to the task. Record the
+   [review session](ai-task.md#independent-review-and-timing-through-the-accepted-commit)
+   against that candidate commit. For an integrated wave, bind all members and
+   required final checks to one candidate with `wave-checkpoint`.
+2. The teamlead checks the result against the user example and records
+   the verdict. For rework, send the failing CSV example back and choose
+   [a repair in the current worktree or a new attempt](ai-task.md#repair-a-reviewed-candidate-in-v2).
+   Keep the rejected revision and findings. If you issue a new attempt,
+   update `RUN` and `WORKTREE` and explicitly transfer any needed edits.
+   For either path, update `SHA` after the repair and repeat the affected
+   tests, configured Verify and independent review with a new session ID.
+3. After approval, integrate the reviewed revision. Check the task status,
+   progress, generated index if present and changelog. If integration
+   changes the commit, refresh `SHA` and repeat the required checks and
+   review. Record the accepted commit with
+   `ai-task complete "$RUN" --accepted-commit "$SHA"`. For explicitly
+   local delivery use `ai-task release "$RUN" local-only`.
+   Inspect remaining holds and plan again before dispatching CSV-002.
+
+## Keep external results accounted for
+
+In a manual or managed Git project, use `ai-task results connect` in
+the primary checkout before creating external packages. Register each
+finished object by exact path, producer, purpose and task. Keep the ID
+with the review request. Use `results clone` for an independent copy and
+`results audit` to check usage. Keep evidence separate from disposable
+packages and leave pending decisions open.
+
+[External results](ai-task.md#external-results) covers pilot builds,
+manual acceptance, dependency reserves and verification copies. Connection
+grants no cleanup rights. Finish only the reviewed ID. Removal requires
+separate authorization, the applicable policy and guaranteed downtime.
+Keep unknown files intact.
+
+See the [threat model](threat-model.md) before trusting task input or
+third-party code. The [operator guide](ai-task-teamlead-sdlc.md) explains
+the roles, and the [CLI reference](ai-task.md) covers recovery and
+continuation.

@@ -9,24 +9,19 @@ Additional skills loaded by that workflow when relevant:
 
 ## Step 0 — detect `.ai-task/`
 
-From repo root, check whether `.ai-task/` exists (for example `[ -d .ai-task ]`).
-
-- **Absent:** do **not** run `ai-task plan`, `dor`, or `run`. Run **`ai-task backlog-order`** for the next task (Priority + `Depends on`). A `plan --strict` init error is expected and is **not** a workflow failure.
-- **Present:** use `ai-task plan` for scheduling (see **When `.ai-task/` exists**).
+For an existing runtime, inspect `ai-task lifecycle status` from the primary checkout. Managed delivery below requires v2 in a Git project with worktrees enabled. Treat a legacy runtime as read-only until explicit migration. An ordinary IDE task can use the manual backlog workflow without initializing or migrating anything.
 
 ## Task selection
 
-**When `.ai-task/` exists** in the repo:
+### Working v2 project
 
-1. Run `ai-task plan` (use `ai-task plan --strict` when delivery gates apply).
-2. Implement the **first task id from plan output** (Priority + `Depends on`), not the first `- [ ]` in file order.
-3. If plan is empty, run `ai-task dor` and hand off to product/teamlead — do not pick another open line.
+From the target project's primary checkout run `ai-task plan --strict --batch 1 --json`. For a next-task request, use the eligible ID in `batch`. Respect scope on a named request. If the batch is empty, inspect `blocked_by_deps`, `owner_only_task_ids` and `wave_capacity`. Report the reason and resolve readiness or capacity before picking work.
 
-**When `.ai-task/` is absent:**
+### No runtime or a read-only legacy project
 
-1. Run `ai-task backlog-order --json` (ordering works without init).
-2. Implement the **first task id** in the output (honors `Depends on` and `Priority`, not raw file order).
-3. If empty, stop; if dependency warnings on stderr, hand off to product to fix backlog metadata.
+Use `ai-task backlog-order --autonomous --json` from the project root. This is a candidate order. It excludes `Agent: human` tasks but can still list their dependents and other unresolved tasks. Read warnings and check the actual blocks. Only pick an open task in scope whose `Depends on:` IDs are all delivered (`[x]` in the active backlog, `backlog/archive/tasks/` or `backlog/archive/BACKLOG-*.md`). Missing, canceled, deferred, failed or open prerequisites block the dependent. Never automate owner-only work, even by explicit ID.
+
+If no eligible task remains, report blocked and owner-only work separately. Inspect the active backlog for owner tasks because the filtered list can be empty. Hand unresolved cycles or missing IDs to **ai-task-product**. Keep the legacy runtime read-only. If the diagnostic command is unavailable, inspect the backlog manually and apply the same checks.
 
 ## Execution
 
@@ -37,4 +32,4 @@ From repo root, check whether `.ai-task/` exists (for example `[ -d .ai-task ]`)
 ## Output
 
 - Updated code and tests.
-- Status flip in `backlog/tasks/[TASK-ID].md` plus the regenerated `BACKLOG.md` index (`python scripts/backlog-store.py regenerate`); in a non-migrated repo, `BACKLOG.md` inline. A `Progress:` line under the task title (required), updated `CHANGELOG.md`, ADRs when required, and `tasks/[TASK-ID].md` only when there is something to keep beyond them.
+- Status flip in `backlog/tasks/[TASK-ID].md` plus the regenerated `BACKLOG.md` index (`python3 "$KIT/scripts/backlog-store.py" --repo . regenerate` (from the project root with `KIT` set to the absolute kit path)); in a non-migrated repo, `BACKLOG.md` inline. A `Progress:` line under the task title (required), updated `CHANGELOG.md`, ADRs when required, and `tasks/[TASK-ID].md` only when there is something to keep beyond them.

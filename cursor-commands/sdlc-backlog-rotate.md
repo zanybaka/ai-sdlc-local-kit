@@ -8,7 +8,9 @@ Additional skills when relevant:
 
 ## Task
 
-Rotate the workspace backlog: move **only closed** (`- [x]`) tasks into the archive, keep **open** (`- [ ]`) and **deferred** (`- [~]`) verbatim, refresh `backlog/id-registry.toml`. In a file-per-task repo (`backlog/tasks/*.md` populated) that is a file move owned by the store tool: `python scripts/backlog-store.py rotate --dry-run`, confirm, then `rotate` (moves `- [x]` files to `backlog/archive/tasks/`, regenerates the `BACKLOG.md` index, refreshes the registry). Only a non-migrated repo uses the legacy text-surgery flow into `backlog/archive/BACKLOG-NNN.md` plus `INDEX.md`. Follow the invariants and workflows in `skills/sdlc-backlog-rotate/SKILL.md`.
+Rotate the workspace backlog: move **only terminal** (done `- [x]` and canceled `- [c]`) tasks into the archive, keep **open** (`- [ ]`) and **deferred** (`- [~]`) verbatim, refresh `backlog/id-registry.toml`. In a file-per-task repo (`backlog/index-skeleton.md` with task files or, for an empty store, `backlog/tasks/.gitkeep`) that is a file move owned by the store tool: `python3 "$KIT/scripts/backlog-store.py" --repo . rotate --dry-run` (from the project root with `KIT` set to the absolute kit path), confirm, then `rotate` (moves `- [x]` and `- [c]` files to `backlog/archive/tasks/`, regenerates the `BACKLOG.md` index, refreshes the registry). Only a non-migrated repo uses the legacy text-surgery flow into `backlog/archive/BACKLOG-NNN.md` plus `INDEX.md`. Follow the invariants and workflows in `skills/sdlc-backlog-rotate/SKILL.md`.
+
+An empty split store has nothing to rotate. If the layout is incomplete, stop and resolve the missing store files before writing. Never treat a generated index as an inline backlog.
 
 **Always** show the pre-flight counts (N closed → archive, M open / K deferred staying) and **wait for confirmation** before writing. Never auto-rotate. Never renumber existing ids. Never move `- [~]` to the archive.
 

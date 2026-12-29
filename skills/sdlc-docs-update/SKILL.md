@@ -5,6 +5,8 @@ description: Update project docs after task delivery, including changelog, the P
 
 # Project documentation updater
 
+For delegated Codex work, use the [stage recommendations](../ai-task-teamlead/reference.md#codex-model-and-effort-by-stage) for documentation and changelog edits. Keep brief updates in the current session.
+
 Keep project artifacts synchronized with delivered work.
 
 ## Steps

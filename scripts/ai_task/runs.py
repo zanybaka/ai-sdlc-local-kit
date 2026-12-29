@@ -1,39 +1,46 @@
 """Runs domain for the ai-task CLI.
 
-Boundary:
-functions whose call chain reaches a name that tests monkeypatch on the
-entrypoint module stay in scripts/ai-task.py. That pins the finalize/reap
-orchestrators (notify_run_outcome -> _telegram_send/_notify_policy_for_root),
-choose_backend_order (refresh_cooldowns -> probe_backend_recovery ->
-backend_env -> _notify_suppress_implement_for_root), backend_env itself,
-state.json I/O (fcntl/msvcrt/_LOCKLESS_PLATFORM_WARNED), the lease pair
-(operator_identity cache), the waiting-quota lifecycle and the guard wrappers
-that write journal rows (maybe_auto_log_anomaly -> operator_identity). This
-module operates on state/run dicts passed in by the entrypoint and never
-imports back into it.
+The lifecycle module coordinates finalization and reaping. It calls
+notification helpers from notify.py and records decisions through
+the journal helpers in decisions.py.
 
-Imports stdlib plus the already-extracted sibling domains (_shared, backlog,
-policy, scheduling) only.
+Run operations also use the project mode, local storage, review queue
+and state helpers.
 """
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import tomllib
 
 from ai_task._shared import app_path, die, now, pid_alive
 from ai_task.backlog import TASK_RE, Task, risk_gates
+from ai_task.local_storage import (
+    LocalStorageBoundReached,
+    read_local_regular_file,
+    require_local_git,
+    require_local_metadata,
+    require_local_worktree,
+    stable_worktree_identity,
+    worktree_creation_identity_error,
+)
 from ai_task.policy import (
     AUTH_WORDS,
     CLAUDE_SANDBOX_ALLOWED_DOMAINS,
@@ -44,14 +51,104 @@ from ai_task.policy import (
     LIMIT_WORDS,
     sandbox_stack_extra,
 )
+from ai_task.project_mode import (
+    WORKTREE_PASS_BYTES,
+    LifecycleError,
+    open_legacy_output,
+    prepare_backend_logs,
+    require_legacy,
+    require_workflow_writer,
+    write_legacy_output,
+)
+from ai_task.review_queue import remove_review_run
 from ai_task.scheduling import (
     broad_scope_words_present,
     predict_task_files,
     task_block_body,
 )
+from ai_task.state import _write_json_atomic, clear_run_ownership_field
+from ai_task.worktree_lock import WorktreeMaintenanceLease, worktree_maintenance_lock
 
-# the run --wait supervision loop polls the child process / log mtimes
-# every `poll_interval` seconds. 2s in production; a test/tuning knob lets the CLI
+_WORKTREE_BUDGET: ContextVar[dict[str, Any] | None] = ContextVar("worktree_budget", default=None)
+_PHASE_PROVENANCE_FIELDS = frozenset(
+    {"checkpoint_id", "generation", "revision", "invocation", "run_id"}
+)
+_WORKER_CHECK_CONTRACT_FIELDS = (
+    "selection",
+    "preparation",
+    "on_unauthorized_broad",
+    "addressed",
+    "allowed_broad",
+    "known_broad",
+)
+
+
+class WorktreeBudgetReached(ValueError):
+    """A read-only capture may resume after using its current allowance."""
+
+
+class WorktreeBeforeSpawnRefusal(ValueError):
+    """The final trusted pre-spawn admission refused before invoking Git."""
+
+
+@contextmanager
+def bounded_worktree_operations(max_seconds: float, max_entries: int):
+    """Apply one cooperative budget to preservation and native checkout release."""
+    token = _WORKTREE_BUDGET.set({"deadline": time.monotonic() + max_seconds, "duration": max_seconds,
+                                  "remaining": max_entries, "bytes": WORKTREE_PASS_BYTES})
+    try:
+        yield _WORKTREE_BUDGET.get()
+    finally:
+        _WORKTREE_BUDGET.reset(token)
+
+
+@contextmanager
+def external_worktree_verification():
+    """Exclude a caller-supplied inspection from the CLI maintenance allowance."""
+    budget = _WORKTREE_BUDGET.get()
+    started = time.monotonic()
+    token = _WORKTREE_BUDGET.set(None)
+    try:
+        yield
+    finally:
+        _WORKTREE_BUDGET.reset(token)
+        if budget is not None:
+            budget["deadline"] += time.monotonic() - started
+
+
+def note_worktree_proof_progress() -> None:
+    budget = _WORKTREE_BUDGET.get()
+    if budget is not None:
+        budget["committed_batches"] = budget.get("committed_batches", 0) + 1
+
+
+def worktree_operation_timeout(entries: int = 0, bytes_count: int = 0, *, capture_metadata: bool = False) -> float:
+    budget = _WORKTREE_BUDGET.get()
+    if budget is None:
+        return 60
+    remaining = budget["deadline"] - time.monotonic()
+    # Git reads a single oversized blob as a stream. Give that native operation
+    # an otherwise unused byte allowance and keep its normal wall-clock deadline.
+    charge = min(bytes_count, WORKTREE_PASS_BYTES)
+    if entries > budget["remaining"]:
+        raise WorktreeBudgetReached("worktree maintenance entry bound reached")
+    # Recovery must still be able to stream one full-pass Git object after
+    # proving ownership. Share the deadline and entry count across both pools.
+    pool = "capture_metadata" if capture_metadata else "bytes"
+    if charge > budget.setdefault(pool, WORKTREE_PASS_BYTES) or remaining <= 0:
+        raise WorktreeBudgetReached("worktree maintenance entry/byte/deadline bound reached")
+    budget["remaining"] -= entries
+    budget[pool] -= charge
+    return min(60, remaining)
+
+def _require_removal_time() -> None:
+    budget = _WORKTREE_BUDGET.get()
+    if budget and worktree_operation_timeout() < min(2, budget["duration"] / 4):
+        raise WorktreeBudgetReached("capture complete; reserve native removal for the next pass")
+
+
+# The run --wait supervision loop polls the child process / log mtimes every
+# `poll_interval` seconds. 2s in production; a test/tuning knob lets the CLI
 # suite poll fast (e.g. 0.01) so --wait tests no longer pay the 2s-per-poll floor.
 POLL_INTERVAL_ENV = "AI_TASK_POLL_INTERVAL_SECONDS"
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
@@ -77,6 +174,7 @@ AGENT_BACKEND_ORDER: dict[str, list[str]] = {
     "cursor_codex": ["cursor_codex"],
     "cursor_auto": ["cursor_auto"],
     "devin": ["devin"],
+    "zcode": ["zcode"],
     "human": [],
 }
 
@@ -214,50 +312,321 @@ def prepare_run_worktree(
     task: Task,
     run_id: str,
 ) -> tuple[Path, str, str]:
+    require_legacy(root)
     if not worktrees_enabled(config):
         return root.resolve(), "", ""
     if not is_git_repository(root):
         die("worktrees_enabled requires a git repository")
     rel_path, branch = planned_worktree(root, task, run_id)
     wt_path = (root / rel_path).resolve()
-    if wt_path.exists():
+    if Path(run_id).name != run_id or wt_path.parent != root.resolve() / ".ai-task" / "worktrees":
+        die("worktree creation requires a direct child of .ai-task/worktrees")
+    if wt_path.exists() or wt_path.is_symlink():
         die(f"worktree path already exists: {rel_path}")
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
-    completed = subprocess.run(
-        ["git", "worktree", "add", "-b", branch, str(wt_path)],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        stderr = (completed.stderr or completed.stdout or "").strip()
-        die(f"git worktree add failed: {stderr}")
-    copy_ignored_agents_md(root, wt_path)
+    timeout = float(config.get("worktree_creation_timeout_seconds", 300))
+    if not math.isfinite(timeout) or timeout <= 0:
+        die("worktree_creation_timeout_seconds must be a finite positive number")
+    journal_path = app_path(root) / "runs" / run_id / "worktree-creation.json"
+    if journal_path.exists():
+        die(f"worktree creation already journaled for {run_id}; inspect cleanup first")
+    journal = {
+        "schema_version": 1, "id": run_id, "task_id": task.id,
+        "worktree_path": rel_path, "worktree_branch": branch,
+        "created_at": now(), "creator_pid": os.getpid(),
+        "phase": "creating", "rollback": "not_attempted",
+    }
+    _write_json_atomic(journal_path, journal)
+    try:
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        # Exclusive directory creation avoids claiming a concurrent foreign
+        # path. Git accepts an existing empty destination.
+        wt_path.mkdir()
+        identity = wt_path.stat()
+        journal["directory_identity"] = [identity.st_dev, identity.st_ino]
+        _write_json_atomic(journal_path, journal)
+        _create_worktree_process(root, wt_path, branch, timeout, journal_path, journal)
+        if journal.get("process_cleanup_warning"):
+            die("worktree process-tree cleanup could not be verified; inspect creation receipt")
+        copy_ignored_agents_md(root, wt_path)
+        if (stable := stable_worktree_identity(root, wt_path)) is not None:
+            current = wt_path.lstat()
+            if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                die("worktree directory changed during creation; inspect creation receipt")
+            journal["stable_directory_identity"] = stable
+        journal.update(phase="ready", finished_at=now())
+        _write_json_atomic(journal_path, journal)
+    except BaseException as exc:
+        # Git may have registered a checkout, run a hook, or left only a
+        # partial directory. None of those is proof that its contents are
+        # disposable. Keep the branch and residue for explicit recovery.
+        journal.update(
+            phase="needs_recovery", failure=type(exc).__name__,
+            rollback="retained_for_inspection", finished_at=now(),
+        )
+        _write_json_atomic(journal_path, journal)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            die(f"worktree creation timed out after {timeout:g}s; retained creation receipt for {run_id}")
+        raise
     return wt_path, rel_path, branch
 
 
-def copy_ignored_agents_md(root: Path, wt_path: Path) -> None:
-    """Give a run's worktree the root AGENTS.md when git ignores it.
-
-    A public repository keeps the canon AGENTS.md as a local copy listed in
-    .gitignore, so `git worktree add` does not bring it and the run would work
-    without the rules its packet tells it to follow. Only an ignored copy is
-    copied: a tracked one is already in the worktree, and an untracked one that
-    is not ignored could be committed by the run.
-    """
-    src = root / "AGENTS.md"
-    dest = wt_path / "AGENTS.md"
-    if not src.is_file() or dest.exists():
-        return
-    ignored = subprocess.run(
-        ["git", "check-ignore", "-q", "AGENTS.md"],
-        cwd=root,
-        capture_output=True,
-        check=False,
+def _create_worktree_process(
+    root: Path, wt_path: Path, branch: str, timeout: float,
+    journal_path: Path, journal: dict[str, Any],
+) -> None:
+    code = _owned_worktree_process(
+        root, ["git", "worktree", "add", "-b", branch, str(wt_path)], timeout,
+        journal_path, journal, "create",
     )
-    if ignored.returncode == 0:
-        shutil.copyfile(src, dest)
+    if code:
+        die(f"git worktree add failed (exit {code}); see {journal_path.parent.name}/worktree-create.stderr.log")
+
+
+def _owned_worktree_process(
+    root: Path, command: list[str], timeout: float, journal_path: Path,
+    journal: dict[str, Any], operation: str, *, before_spawn: Callable[[], None] | None = None,
+    exclusive_logs: bool = False, git_env: dict[str, str] | None = None,
+) -> int:
+    """Bound Git and its checkout hook to one owned process group."""
+    from ai_task.writer_barrier import record_git_process, require_git_writer
+
+    v2 = require_git_writer(root)
+    process = None
+    launch_entered = False
+    handlers = {}
+    pending_signal = None
+    stdout_path = journal_path.parent / f"worktree-{operation}.stdout.log"
+    stderr_path = journal_path.parent / f"worktree-{operation}.stderr.log"
+
+    def interrupted(signum: int, _frame: Any) -> None:
+        nonlocal pending_signal
+        if process is None:
+            # Popen may have created the child before returning its handle.
+            # Defer cancellation until assignment makes cleanup possible.
+            pending_signal = signum
+            return
+        raise InterruptedError(f"worktree {operation} interrupted by signal {signum}")
+
+    def check_logs() -> None:
+        for log_path in (stdout_path, stderr_path):
+            require_local_metadata(log_path.parent)
+            if log_path.is_symlink():
+                raise ValueError("symlinked worktree process log is unsupported; retain original")
+            if log_path.exists():
+                require_local_metadata(log_path)
+
+    try:
+        if os.name != "posix":
+            # Without a Job Object a hook may detach before taskkill can
+            # find its parent. Relative hook paths can appear only after
+            # checkout, and conditional includes can change at the target
+            # branch/gitdir. Neither has a verifiable pre-launch hook set.
+            include_code, _ = git_text(root, "config", "--includes", "--name-only", "--get-regexp", r"^includeif\.")
+            if include_code != 1:
+                die("bounded worktree creation with conditional Git includes is unsupported on Windows")
+            hook_code, configured_hooks = git_text(root, "config", "--path", "--get", "core.hooksPath")
+            if hook_code not in (0, 1) or (hook_code == 0 and not os.path.isabs(configured_hooks)):
+                die("bounded worktree creation requires a verified default or absolute core.hooksPath on Windows")
+            code, hook_dir = git_text(root, "rev-parse", "--git-path", "hooks")
+            hooks = root / hook_dir
+            if code or any(
+                (hooks / (name + suffix)).is_file()
+                for name in ("post-checkout", "post-index-change", "reference-transaction")
+                for suffix in ("", ".exe")
+            ):
+                die("bounded worktree creation with installed Git hooks requires POSIX process groups")
+        check_logs()
+        # Non-main-thread callers cannot install handlers; KeyboardInterrupt
+        # and timeout cleanup still use the same finally path.
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                handlers[sig] = signal.signal(sig, interrupted)
+        except ValueError:
+            pass
+        # Files avoid pipe inheritance deadlocks and unbounded output in RAM.
+        mode = "xb" if exclusive_logs else "wb"
+        with stdout_path.open(mode) as out, stderr_path.open(mode) as err:
+            if before_spawn is not None:
+                before_spawn()
+                timeout = min(timeout, worktree_operation_timeout())
+            launch_entered = True
+            try:
+                process = subprocess.Popen(
+                    command,
+                    cwd=root, stdout=out, stderr=err, env=git_env,
+                    start_new_session=os.name == "posix",
+                )
+            except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+                # POSIX Popen reports these exec/setup errors before the
+                # requested executable can run. Other launch failures retain
+                # the unknown-outcome receipt.
+                if before_spawn is not None and os.name == "posix":
+                    raise WorktreeBeforeSpawnRefusal(str(exc)) from exc
+                raise
+            journal["creation_pid" if operation == "create" else "removal_pid"] = process.pid
+            record_git_process(root, process.pid)
+            _write_json_atomic(journal_path, journal)
+            if pending_signal is not None:
+                interrupted(pending_signal, None)
+            code = process.wait(timeout=timeout)
+        return code
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        if before_spawn is not None and not launch_entered:
+            raise WorktreeBeforeSpawnRefusal(str(exc)) from exc
+        raise
+    finally:
+        try:
+            for sig in handlers:
+                signal.signal(sig, signal.SIG_IGN)
+            if process is not None:
+                if process.poll() is None and sys.platform == "darwin":
+                    # Diagnose a hung owned process before terminating it. Keep
+                    # potentially sensitive samples out of normal CLI output.
+                    for diagnostic in (["lsof", "-p", str(process.pid), "-d", "cwd"], ["sample", str(process.pid), "2"]):
+                        try:
+                            subprocess.run(diagnostic, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                if os.name == "posix":
+                    def signal_group(signum: int) -> None:
+                        # Reaping the leader can free its numeric group id.
+                        # Leave unconfirmed v2 descendants behind the barrier.
+                        if not v2 or process.poll() is None:
+                            os.killpg(process.pid, signum)
+
+                    try:
+                        signal_group(signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        journal["process_cleanup_warning"] = "SIGTERM process-group permission denied"
+                        if process.poll() is None:
+                            process.terminate()
+                    time.sleep(0.05)
+                    try:
+                        signal_group(signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        # macOS can return EPERM for a group containing only
+                        # dead children. Keep the original failure and expose
+                        # uncertainty rather than claiming a verified join.
+                        journal["process_cleanup_warning"] = "SIGKILL process-group permission denied"
+                        if process.poll() is None:
+                            process.kill()
+                elif process.poll() is None:
+                    killed = subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                        capture_output=True, timeout=10, check=False,
+                    )
+                    if killed.returncode:
+                        journal["process_cleanup_warning"] = "taskkill process-tree termination failed"
+                process.wait(timeout=10)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+
+
+def worktree_creation_inventory(root: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Reconcile creation receipts, state, Git and disk without adopting residue."""
+    root = root.resolve()
+    base = app_path(root) / "worktrees"
+    rows: dict[str, dict[str, Any]] = {}
+    runs = state.get("runs", {})
+    journal_root = app_path(root) / "runs"
+    for path in sorted(journal_root.glob("*/worktree-creation.json")):
+        receipt_rel = str(path.relative_to(root))
+        rows[receipt_rel] = {"ownership": "invalid_receipt", "worktree_path": receipt_rel}
+        try:
+            record = json.loads(read_local_regular_file(path, 16384))
+            rid = path.parent.name
+            rel = f".ai-task/worktrees/{rid}"
+            if record.get("schema_version") != 1 or record.get("id") != rid or record.get("worktree_path") != rel:
+                continue
+            target = root / rel
+            problem = worktree_creation_identity_error(root, target, record) if os.path.lexists(target) else None
+            rows[rel] = {
+                "run_id": rid, "worktree_path": rel, "ownership": "unknown_foreign" if problem else "journaled",
+                "phase": record.get("phase"), "rollback": record.get("rollback"),
+                "creator_alive": pid_alive(record.get("creator_pid")) if record.get("phase") == "creating" else False,
+                "state_recorded": rid in runs,
+            }
+            if problem:
+                rows[rel]["ownership_error"] = problem
+            rows.pop(receipt_rel)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    for rid, run in runs.items():
+        rel = run.get("worktree_path")
+        if rel:
+            row = rows.setdefault(rel, {"run_id": rid, "worktree_path": rel, "ownership": "state_only"})
+            row["state_recorded"] = True
+            row["state_matches"] = row.get("run_id") == rid
+    code, output = git_text(root, "worktree", "list", "--porcelain", "-z")
+    registered = {}
+    if code == 0:
+        for block in output.split("\0\0"):
+            fields = block.split("\0")
+            if fields and fields[0].startswith("worktree "):
+                registered[fields[0][9:]] = fields
+    else:
+        rows[".ai-task/worktrees"] = {
+            "worktree_path": ".ai-task/worktrees", "ownership": "inspection_error",
+            "inspection_error": "cannot list Git worktrees; recovery refused",
+        }
+    try:
+        children = list(base.iterdir()) if base.is_dir() else []
+    except OSError:
+        children = []
+        rows[".ai-task/worktrees"] = {
+            "worktree_path": ".ai-task/worktrees", "ownership": "inspection_error",
+            "inspection_error": "cannot inspect worktree directory; recovery refused",
+        }
+    for child in children:
+        if not child.is_dir() and not child.is_symlink():
+            continue
+        rel = str(child.relative_to(root))
+        rows.setdefault(rel, {"worktree_path": rel, "ownership": "unknown_foreign"})
+    for absolute in registered:
+        candidate = Path(absolute)
+        if candidate.parent == base:
+            rel = str(candidate.relative_to(root))
+            rows.setdefault(rel, {"worktree_path": rel, "ownership": "unknown_foreign"})
+    for row in rows.values():
+        path = root / row["worktree_path"]
+        fields = registered.get(str(path), [])
+        row.update(
+            directory_present=path.exists() or path.is_symlink(),
+            git_registered=bool(fields) if code == 0 else None,
+            git_locked=any(f == "locked" or f.startswith("locked ") for f in fields),
+        )
+        if code != 0:
+            row["inspection_error"] = "cannot list Git worktrees; recovery refused"
+    return sorted(rows.values(), key=lambda row: row["worktree_path"])
+
+
+def copy_ignored_agents_md(root: Path, wt_path: Path) -> None:
+    """Give a run's worktree the root shared-rules files git ignores.
+
+    A public repository keeps the canon AGENTS.md and AGENTS.conventions.md as
+    local copies listed in .gitignore, so `git worktree add` does not bring them
+    and the run would work without rules its packet tells it to follow. Only an
+    ignored copy is copied: a tracked one is already in the worktree, and an
+    untracked one that is not ignored could be committed by the run.
+    """
+    for name in ("AGENTS.md", "AGENTS.conventions.md"):
+        src = root / name
+        dest = wt_path / name
+        if not src.is_file() or dest.exists():
+            continue
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", name],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+        if ignored.returncode == 0:
+            shutil.copyfile(src, dest)
 
 
 def resolve_run_cwd(root: Path, run: dict[str, Any]) -> Path:
@@ -268,37 +637,170 @@ def resolve_run_cwd(root: Path, run: dict[str, Any]) -> Path:
 
 
 def remove_run_worktree(
-    root: Path, run: dict[str, Any], *, force: bool = False
+    root: Path, run: dict[str, Any], *, force: bool = False,
+    before_native: Callable[[], None] | None = None,
+    before_spawn: Callable[[], None] | None = None,
 ) -> str | None:
+    require_legacy(root)
     rel = str(run.get("worktree_path", "") or "")
     if not rel:
         return None
     wt_path = root / rel
+    run_id = str(run.get("id") or Path(rel).name)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id) or rel != f".ai-task/worktrees/{run_id}":
+        return "removal requires exact managed run ownership"
+    if wt_path.is_symlink() or wt_path.parent.is_symlink():
+        return "symlinked checkout is unsupported; retain original"
+    receipt = root / ".ai-task/runs" / run_id / "worktree-removal.json"
+    creation = receipt.with_name("worktree-creation.json")
+    stable_creation: tuple[bytes, dict[str, Any]] | None = None
+    try:
+        if any(path.is_symlink() for path in (receipt, receipt.parent, receipt.parent.parent, root / ".ai-task")):
+            return "symlinked removal receipt is unsupported; retain original"
+        if receipt.exists():
+            previous = json.loads(read_local_regular_file(receipt, 16384))
+            if not isinstance(previous, dict) or previous.get("phase") != "removed" or wt_path.exists():
+                return "prior removal receipt exists; inspect remaining checkout, Git registration and restore records before explicitly clearing that receipt"
+        if wt_path.exists() and os.path.lexists(creation):
+            try:
+                creation_bytes = read_local_regular_file(creation, 16384)
+                record = json.loads(creation_bytes)
+            except (OSError, ValueError) as exc:
+                return f"creation receipt requires inspection: {exc}"
+            if (
+                not isinstance(record, dict)
+                or record.get("schema_version") != 1
+                or record.get("id") != run_id
+                or record.get("phase") != "ready"
+                or record.get("worktree_path") != rel
+            ):
+                return "creation receipt ownership requires inspection; retain checkout"
+            if problem := worktree_creation_identity_error(root, wt_path, record):
+                return f"creation receipt ownership requires inspection: {problem}"
+            if record.get("stable_directory_identity") is not None:
+                stable_creation = creation_bytes, record
+        require_local_worktree(root, wt_path, deadline=time.monotonic() + worktree_operation_timeout())
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        if before_native is not None and isinstance(
+            exc, (WorktreeBudgetReached, LocalStorageBoundReached, subprocess.TimeoutExpired)
+        ):
+            raise
+        return str(exc)
     if not wt_path.exists():
-        run.pop("worktree_path", None)
+        clear_run_ownership_field(run, "worktree_path")
         run.pop("worktree_branch", None)
         return None
-    cmd = ["git", "worktree", "remove", str(wt_path)]
+    journal = {"version": 1, "run_id": run_id, "original": rel, "phase": "removing", "contents_verified": False}
+    try:
+        require_local_metadata(receipt.parent)
+    except FileNotFoundError:
+        pass  # the atomic writer creates missing legacy run directories
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if before_native is not None:
+        before_native()
+    from ai_task.workspace_worker_checks import preserve_workspace_checks
+
+    try:
+        retained_checks = preserve_workspace_checks(root, run_id, run)
+    except (OSError, ValueError) as exc:
+        if before_native is not None and isinstance(exc, (WorktreeBudgetReached, LocalStorageBoundReached)):
+            raise
+        return f"workspace check evidence requires inspection; retain checkout: {exc}"
+    if retained_checks:
+        run["workspace_worker_check_receipts"] = retained_checks
+    confirm_native = before_spawn
+    if stable_creation is not None:
+        creation_bytes, record = stable_creation
+        try:
+            observed = require_local_metadata(wt_path)
+        except (ValueError, OSError) as exc:
+            return f"cannot recheck checkout before native removal: {exc}"
+        identity = [observed.st_dev, observed.st_ino]
+        journal.update(creation_receipt_sha256=hashlib.sha256(creation_bytes).hexdigest(), observed_directory_identity=identity)
+
+        def confirm_native() -> None:
+            current = require_local_metadata(wt_path)
+            if (
+                [current.st_dev, current.st_ino] != identity
+                or read_local_regular_file(creation, 16384) != creation_bytes
+                or worktree_creation_identity_error(root, wt_path, record)
+            ):
+                raise ValueError("checkout or creation receipt changed before native removal; retained for inspection")
+            if before_spawn is not None:
+                before_spawn()
+
+    try:
+        error = _run_worktree_removal(root, wt_path, receipt, journal, force=force, operation="remove", before_spawn=confirm_native)
+    except WorktreeBeforeSpawnRefusal as exc:
+        return str(exc)
+    if error:
+        return error
+    clear_run_ownership_field(run, "worktree_path")
+    # The branch ref outlives its checkout. Release it separately.
+    return None
+
+
+def _run_worktree_removal(
+    root: Path, path: Path, receipt: Path, journal: dict[str, Any], *, force: bool, operation: str,
+    before_spawn: Callable[[], None] | None = None,
+) -> str | None:
+    """Run one already-admitted native removal and retain its own receipt."""
+    _require_removal_time()
+    cmd = ["git", "worktree", "remove", str(path)]
     if force:
         cmd.append("--force")
-    completed = subprocess.run(
-        cmd, cwd=root, capture_output=True, text=True, check=False
-    )
-    if completed.returncode != 0:
-        return (
-            completed.stderr or completed.stdout or "git worktree remove failed"
-        ).strip()
-    subprocess.run(
-        ["git", "worktree", "prune"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    run.pop("worktree_path", None)
-    # `worktree_branch` deliberately survives here: the ref outlives the
-    # worktree, and a name dropped from state is a ref nothing can find again.
-    # `release_run_worktree` clears it once the ref is gone.
+
+    prepared = None
+    prepared_bytes = (json.dumps(journal, indent=2, ensure_ascii=False) + "\n").encode() if before_spawn else b""
+
+    def owns_prepared_receipt() -> bool:
+        if prepared is None:
+            return False
+        try:
+            info = require_local_metadata(receipt)
+            return (info.st_dev, info.st_ino) == prepared and read_local_regular_file(receipt, 16384, expected=info) == prepared_bytes
+        except (ValueError, OSError):
+            return False
+
+    def admit() -> None:
+        if not owns_prepared_receipt():
+            raise ValueError("prepared removal recovery receipt changed before Git dispatch")
+        if before_spawn is not None:
+            before_spawn()
+        _require_removal_time()
+
+    retain_receipt = before_spawn is None
+    try:
+        if before_spawn is None:
+            _write_json_atomic(receipt, journal)
+            timeout = min(30, worktree_operation_timeout())
+            code = _owned_worktree_process(root, cmd, timeout, receipt, journal, operation)
+        else:
+            try:
+                prepared = _write_json_atomic(receipt, journal, create_only=True)
+                timeout = min(30, worktree_operation_timeout())
+            except (ValueError, OSError) as exc:
+                raise WorktreeBeforeSpawnRefusal(str(exc)) from exc
+            retain_receipt = True
+            code = _owned_worktree_process(root, cmd, timeout, receipt, journal, operation, before_spawn=admit)
+        if code or journal.get("process_cleanup_warning"):
+            journal.update(phase="needs_inspection", exit_code=code)
+            return f"removal incomplete; inspect {receipt.relative_to(root)} and remaining checkout; no automatic retry"
+        journal["phase"] = "removed"
+    except WorktreeBeforeSpawnRefusal:
+        retain_receipt = False
+        if owns_prepared_receipt():
+            receipt.unlink()
+        raise
+    except (subprocess.TimeoutExpired, InterruptedError, KeyboardInterrupt, OSError, ValueError) as exc:
+        journal.update(phase="needs_inspection", failure=type(exc).__name__)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        return f"removal stopped ({type(exc).__name__}); inspect {receipt.relative_to(root)} and remaining checkout; no automatic retry"
+    finally:
+        if retain_receipt:
+            _write_json_atomic(receipt, journal)
     return None
 
 
@@ -320,7 +822,7 @@ def worktree_dirty_paths(root: Path, run: dict[str, Any]) -> list[str]:
     if not wt_path.is_dir():
         return []
     completed = subprocess.run(
-        ["git", "status", "--porcelain"],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
         cwd=wt_path,
         text=True,
         capture_output=True,
@@ -350,6 +852,7 @@ def git_text(cwd: Path, *args: str) -> tuple[int, str]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=worktree_operation_timeout(),
     )
     output = (completed.stdout or completed.stderr or "").strip()
     return completed.returncode, output
@@ -397,40 +900,63 @@ def cleanup_branch_ahead_count(
 
 
 def worktree_keep_reason(
-    root: Path, run: dict[str, Any], *, force: bool = False
+    root: Path, run: dict[str, Any], *, force: bool = False, local_checked: bool = False,
+    receipt_owned: bool = False,
 ) -> str | None:
     """Why a run's worktree must survive a sweep, or None when it is disposable.
 
-    Two independent questions, both of which have to come back clean:
-    does the working tree hold uncommitted work, and does the
-    branch hold commits the base does not have. Every status that can own a
-    worktree is asked - a `done` run is not exempt, since the release contract
-    leaves its work uncommitted just as often. `force` answers None for both,
-    which is the single documented override.
+    Only an inactive terminal checkout on its recorded run branch is eligible.
+    Its branch preserves committed work independently of the checkout.
+    Explicit `force` can discard uncommitted work, but does not
+    turn a live, review, detached or foreign checkout into a disposable one.
+
+    ``receipt_owned`` covers a checkout owned by a validated
+    creation receipt with no run row at all: the receipt's own proof (dead
+    creator, exact identity, no run record) replaces the run-status checks,
+    and every Git-level barrier below still applies unchanged.
     """
-    if force:
+    rel = str(run.get("worktree_path", "") or "")
+    wt_path = root / rel if rel else None
+    if wt_path is None or not wt_path.exists():
         return None
-    dirty = worktree_dirty_paths(root, run)
-    if dirty:
+    try:
+        if not local_checked:
+            require_local_worktree(root, wt_path, deadline=time.monotonic() + worktree_operation_timeout())
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if not receipt_owned:
+        status = run.get("status")
+        if status not in {"done", "failed", "dry_run", "backend_unusable", "superseded"}:
+            return f"run status {status or 'unknown'} is not terminal; finish review or recovery first"
+        if pid_alive(run.get("pid")):
+            return "run process is still alive; stop or finish it before removing the worktree"
+    branch = current_git_branch(wt_path)
+    if not branch or not git_branch_exists(root, branch):
+        return "cannot verify a named branch for the checkout; retain its commits before removal"
+    if not branch.startswith(RUN_BRANCH_NAMESPACE):
+        return f"checkout branch {branch} is outside the run namespace; keeping the worktree"
+    recorded_branch = str(run.get("worktree_branch", "") or "")
+    if recorded_branch and recorded_branch != branch:
+        return f"checkout branch {branch} differs from recorded branch {recorded_branch}; keeping the worktree"
+    status_code, status_output = git_text(
+        wt_path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"
+    )
+    if status_code != 0:
+        return "cannot read checkout status; keeping the worktree"
+    if status_output and not force:
+        dirty = status_output.splitlines()
         shown = ", ".join(dirty[:5])
         if len(dirty) > 5:
             shown += f" (+{len(dirty) - 5} more)"
-        rel = str(run.get("worktree_path", "") or "")
         return (
             f"uncommitted changes in {rel}: {shown}; "
             "commit or move the work, or pass --force to discard it"
         )
-    ahead, base, branch, reason = cleanup_branch_ahead_count(root, run)
-    if ahead is None:
-        return (
-            f"cannot verify commits ahead of the default branch ({reason}); "
-            "pass --force to remove"
-        )
-    if ahead > 0:
-        return (
-            f"branch {branch} is {ahead} commit(s) ahead of {base}; "
-            "run verdict/complete first or pass --force to remove"
-        )
+    index_code, index_output = git_text(wt_path, "ls-files", "--stage")
+    if index_code != 0:
+        return "cannot inspect checkout index ownership; keeping the worktree"
+    if any(line.startswith("160000 ") for line in index_output.splitlines()):
+        return "checkout contains submodules; preserve their separate Git objects before removal"
     return None
 
 
@@ -447,12 +973,14 @@ def delete_git_branch(root: Path, branch: str, *, force: bool = False) -> str | 
 
 
 def release_run_worktree(
-    root: Path, run: dict[str, Any], *, force: bool = False
+    root: Path, run: dict[str, Any], *, force: bool = False,
+    receipt_owned: bool = False,
+    _maintenance_lock: WorktreeMaintenanceLease | None = None,
 ) -> dict[str, str]:
     """Remove a run's worktree and, when it is safe, its branch.
 
-    The worktree removal itself always passes git's `--force`, because callers
-    gate that decision upstream with `worktree_keep_reason`. The `force`
+    The checkout guard passes here as well as at the command boundary. Git's
+    own refusal remains in effect unless the operator supplies `force`. The `force`
     argument here is the operator's `--force`: it decides whether a branch with
     commits the base does not have is deleted anyway.
 
@@ -460,10 +988,33 @@ def release_run_worktree(
     when the ref survives). Commits ahead are counted before the removal, since
     resolving an unrecorded branch name needs the worktree.
     """
+    require_legacy(root)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(worktree_maintenance_lock(root, held=_maintenance_lock))
+        except (ValueError, OSError) as exc:
+            return {"error": str(exc), "branch": str(run.get("worktree_branch", "")), "branch_deleted": "", "branch_kept": ""}
+        return _release_run_worktree(root, run, force=force, receipt_owned=receipt_owned)
+
+
+def _release_run_worktree(
+    root: Path, run: dict[str, Any], *, force: bool, receipt_owned: bool,
+) -> dict[str, str]:
+    try:
+        require_local_git(root, deadline=time.monotonic() + worktree_operation_timeout())
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return {"error": str(exc), "branch": str(run.get("worktree_branch", "")), "branch_deleted": "", "branch_kept": ""}
+    keep_reason = worktree_keep_reason(root, run, force=force, receipt_owned=receipt_owned)
+    if keep_reason:
+        return {"error": keep_reason, "branch": str(run.get("worktree_branch", "")), "branch_deleted": "", "branch_kept": ""}
     branch = str(cleanup_worktree_branch(root, run) or "")
     ahead, base, _branch, reason = cleanup_branch_ahead_count(root, run)
     result = {"error": "", "branch": branch, "branch_deleted": "", "branch_kept": ""}
-    error = remove_run_worktree(root, run, force=True)
+    keep_reason = worktree_keep_reason(root, run, force=force, receipt_owned=receipt_owned)
+    if keep_reason:
+        result["error"] = keep_reason
+        return result
+    error = remove_run_worktree(root, run, force=force)
     if error:
         result["error"] = error
         return result
@@ -473,6 +1024,7 @@ def release_run_worktree(
     if not branch.startswith(RUN_BRANCH_NAMESPACE):
         # Refs this tool did not create are never candidates for deletion.
         run["worktree_branch"] = branch
+        result["branch_kept"] = "outside the run namespace"
         return result
     if not git_branch_exists(root, branch):
         run.pop("worktree_branch", None)
@@ -584,7 +1136,7 @@ def agent_preferred_backends(task: Task, policy: dict[str, Any]) -> list[str] | 
     if agent in AGENT_BACKEND_ORDER:
         return list(AGENT_BACKEND_ORDER[agent])
     die(
-        f"unknown Agent: {agent} on task {task.id} (use auto, claude, cursor, codex, devin, or human)"
+        f"unknown Agent: {agent} on task {task.id} (use auto, claude, cursor, codex, devin, zcode, or human)"
     )
     return None  # unreachable
 
@@ -593,7 +1145,7 @@ TEAMLEAD_MARKERS = ("CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
 
 
 def teamlead_host() -> tuple[str | None, str]:
-    """markers are hints, not authentication or permission evidence."""
+    """Markers are hints, not authentication or permission evidence."""
     worker = os.environ.get("AI_TASK_WORKER_BACKEND")
     if worker:
         return (worker if worker in {"claude", "codex"} else None), "worker executor"
@@ -639,7 +1191,7 @@ def primary_backend_names(task: Task, policy: dict[str, Any]) -> list[str]:
 
 
 def is_in_session_backend(backend: dict[str, Any]) -> bool:
-    """the teamlead's own subagent executes the run; ai-task launches nothing."""
+    """The teamlead's own subagent executes the run; ai-task launches nothing."""
     return bool(backend.get("in_session", False))
 
 
@@ -687,47 +1239,66 @@ def executor_choice(
     named: str | None = None,
     no_questions: bool = False,
     host: str | None = None,
+    decisions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Which executor mode a batch uses and whether the teamlead must ask.
+    """Resolve current request, persistent project choice, then built-in default.
 
-    A mode named in the owner's request wins and is never re-asked. Otherwise a
-    batch of more than one wave or more than ``ask_above_tasks`` tasks asks, with
-    the policy default as the recommended answer, unless an owner's intent forbids
-    questions; a smaller batch takes the policy default silently.
+    An explicit policy default is current project state and beats historical
+    journal rows. Only rows explicitly marked scope=project are persistent;
+    unscoped legacy rows and engagement overrides never become standing choices.
+    Batch counts remain diagnostic. Confirmation requires an explicit opt-in.
+    This selects a mode, not a backend/vendor or an access authorization.
     """
     config = executor_config(policy)
-    default = str(config.get("default", "headless") or "headless")
-    if default not in EXECUTOR_MODES:
-        default = "headless"
+    saved = None
+    for row in reversed(decisions or []):
+        if not isinstance(row, dict) or not isinstance(row.get("signals"), dict):
+            continue
+        if row["signals"].get("scope") != "project":
+            continue
+        choice = row.get("choice")
+        if choice in {f"executor:{mode}" for mode in EXECUTOR_MODES}:
+            saved = row
+            break
+    if "default" in config:
+        default, source = config["default"], "policy"
+        if default not in EXECUTOR_MODES:
+            die('[executor] default must be "headless" or "in_session"; correct the project setting')
+    elif saved:
+        default, source = saved["choice"].split(":", 1)[1], "decision"
+    else:
+        default, source = "headless", "default"
+    confirm = config.get("confirm", False)
+    if not isinstance(confirm, bool):
+        die("[executor] confirm must be true or false")
     try:
         threshold = int(config.get("ask_above_tasks", DEFAULT_EXECUTOR_ASK_ABOVE_TASKS))
     except (TypeError, ValueError):
         threshold = DEFAULT_EXECUTOR_ASK_ABOVE_TASKS
     large = waves > 1 or tasks > threshold
-    if named:
-        mode, source, ask = named, "request", False
-    elif no_questions:
-        mode, source, ask = default, "intent", False
-    elif large:
-        mode, source, ask = default, "answer", True
-    else:
-        mode, source, ask = default, "policy", False
+    if named is not None and named not in EXECUTOR_MODES:
+        die('named executor must be "headless" or "in_session"')
+    mode = named or default
+    selection_source = "request" if named else source
+    ask = confirm and not named and not no_questions
     backend = in_session_backend_for_host(host) if mode == "in_session" else None
     if ask:
-        reason = (
-            f"batch of {tasks} task(s) in {waves} wave(s) exceeds one wave or "
-            f"{threshold} task(s); ask with {default} recommended"
-        )
-    elif source == "request":
-        reason = "mode named in the request"
-    elif source == "intent":
-        reason = "intent forbids questions; policy default taken and reported"
+        reason = f"project explicitly enables executor confirmation; recommend {default}"
+    elif named:
+        reason = "mode named in the current request; standing project choice unchanged"
     else:
-        reason = f"batch within one wave and {threshold} task(s); policy default"
+        reason = f"{source} choice reused; batch size does not require confirmation"
+    if no_questions:
+        reason += "; current intent forbids questions"
     return {
         "mode": mode,
         "recommended": default,
-        "source": source,
+        "source": "intent" if no_questions and not named else selection_source,
+        "selection_source": selection_source,
+        "decision_id": saved.get("id") if saved and selection_source == "decision" else None,
+        "scope": "engagement" if named else "project" if source != "default" else "default",
+        "confirmation_required": confirm,
+        "capability_ready": mode != "in_session" or backend is not None,
         "ask": ask,
         "large_batch": large,
         "ask_above_tasks": threshold,
@@ -738,11 +1309,36 @@ def executor_choice(
     }
 
 
-# The worker-done contract: what a worker reports when
-# it ends. An in-session worker reports through `ai-task worker-done --outcome
-# --final-text --note`; a headless Codex worker returns the same three fields as
-# its final message, held to this schema by `codex exec --output-schema`.
+# Keep the headless JSON schema independent of the host's stop attestations.
 WORKER_OUTCOMES = ("success", "failure", "limited")
+IN_SESSION_OUTCOMES = (*WORKER_OUTCOMES, "partial")
+IN_SESSION_LIMIT_SIGNALS = ("rate_limit", "quota_exhausted")
+
+
+def awaiting_worker(run: dict[str, Any]) -> bool:
+    # A timeout can still receive the original answer. A stopped partial
+    # handoff is final even though both states need recovery.
+    return run.get("status") in {"running", "paused"} or (
+        run.get("status") == "needs_recovery" and not run.get("worker_stopped_at")
+    )
+
+
+def late_worker_activity(run: dict[str, Any], action: str) -> None:
+    run["late_worker_activity"] = {"action": action, "at": now()}
+    run["worker_ownership_pending"] = True
+
+
+def worker_activity_view(run: dict[str, Any]) -> dict[str, Any]:
+    """The same bounded evidence in both v2 status views."""
+    view = {key: run[key] for key in (
+        "worker_progress_at", "worker_stopped_at", "limit_signal",
+        "late_worker_activity", "worker_ownership_pending",
+    ) if key in run}
+    if run.get("worker_ownership_pending"):
+        view["worker_reconciliation"] = f"ai-task worker-event {run['id']} stopped"
+    return view
+
+
 WORKER_REPORT_SCHEMA_FILE = "worker-done.schema.json"
 WORKER_REPORT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -780,7 +1376,7 @@ def write_worker_report_schema(output_dir: Path) -> Path:
     path = output_dir / WORKER_REPORT_SCHEMA_FILE
     text = json.dumps(WORKER_REPORT_SCHEMA, indent=2) + "\n"
     if not path.is_file() or path.read_text(encoding="utf-8") != text:
-        path.write_text(text, encoding="utf-8")
+        write_legacy_output(path, text)
     return path
 
 
@@ -877,6 +1473,22 @@ def codex_sandbox_args(run_cwd: Path, stacks: list[str]) -> list[str]:
     return args
 
 
+_model_guard: ContextVar[list[int] | None] = ContextVar("model_guard", default=None)
+
+
+@contextmanager
+def without_model_commands() -> Iterator[list[int]]:
+    """Count and reject backend dispatch on the synchronous maintenance path."""
+    counts = [0]
+    token = _model_guard.set(counts)
+    try:
+        yield counts
+        if counts[0]:
+            raise LifecycleError("model command attempted during maintenance")
+    finally:
+        _model_guard.reset(token)
+
+
 def backend_command(
     backend: dict[str, Any],
     prompt: str,
@@ -885,13 +1497,20 @@ def backend_command(
     output_dir: Path | None = None,
     run_cwd: Path | None = None,
 ) -> list[str]:
+    guard = _model_guard.get()
+    if guard is not None:
+        guard[0] += 1
+        raise LifecycleError("no model commands during maintenance")
     command = str(backend.get("command", ""))
     args = [str(arg) for arg in backend.get("args", [])]
     args.extend(str(arg) for arg in backend.get("extra_args", []))
     prompt_arg = str(backend.get("prompt_arg", ""))
     result = [command]
-    if workspace is not None and command == "cursor-agent":
-        result.extend(["--workspace", str(workspace)])
+    # Preserve pre-capability Cursor recipes while allowing wrappers/custom CLIs.
+    workspace_arg = backend.get("workspace_arg", "--workspace" if command == "cursor-agent" else "")
+    target = run_cwd if run_cwd is not None else workspace
+    if target is not None and workspace_arg:
+        result.extend([str(workspace_arg), str(target)])
     result.extend(args)
     if backend.get("hook_trust_from_home"):
         result.extend(codex_home_hook_trust_args())
@@ -905,6 +1524,8 @@ def backend_command(
         result.extend([str(backend["output_schema_arg"]), str(schema)])
     if output_dir is not None and backend.get("output_last_message_arg"):
         result.extend([str(backend["output_last_message_arg"]), str(output_dir / "final.md")])
+    if output_dir is not None and Path(command).name == "devin" and "--export" not in result:
+        result.extend(["--export", str(output_dir / "devin-session.json")])
     if prompt_arg:
         result.extend([prompt_arg, prompt])
     elif not backend.get("stdin_prompt", True):
@@ -926,7 +1547,7 @@ def run_age_seconds(run: dict[str, Any]) -> float | None:
 
 
 
-SCOPE_SNAPSHOT_DIR = "scope-pre"
+SCOPE_SNAPSHOT_DIR = "tmp/scope-pre"
 SCOPE_GUARD_MAX_EDITS = 200
 SCOPE_ACK_CHOICE = "scope_ack"
 
@@ -990,16 +1611,38 @@ def sensitive_file_hashes(
 def capture_scope_snapshot(
     run_dir: Path, run_cwd: Path, policy: dict[str, Any]
 ) -> dict[str, Any]:
-    """Copy configured task files into run_dir/scope-pre as the pre-run state.
+    """Capture configured task files in one content-addressed Git tree.
 
     Returns the guard manifest stored on the run record: the files configured at
     launch plus the subset that existed and was snapshotted, and the sensitive
-    control-file hashes. Best-effort — a copy failure skips that
-    file rather than failing the launch.
+    control-file hashes. Best-effort — a snapshot failure falls
+    back to the legacy physical copy rather than failing the launch.
     """
     if not scope_guard_enabled(policy):
         return {"files": [], "captured": []}
     files = scope_guard_task_files(policy)
+    root = run_dir.parents[2]
+    require_workflow_writer(root)
+    try:
+        from ai_task.run_snapshots import capture_run_snapshot
+
+        snapshot = capture_run_snapshot(root, run_dir.name, run_cwd, files)
+        return {
+            "snapshot_manifest": (
+                Path(".ai-task/runs") / run_dir.name / "input-snapshot.json"
+            ).as_posix(),
+            "snapshot_tree": snapshot["tree"],
+            "files": files,
+            "captured": [item["path"] for item in snapshot["entries"]],
+            "sensitive": sensitive_file_hashes(run_cwd),
+        }
+    except LifecycleError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Compatibility fallback for a non-Git or temporarily unavailable
+        # repository. It remains visible to bounded legacy adoption.
+        pass
+    require_workflow_writer(root)
     captured: list[str] = []
     for rel in files:
         src = run_cwd / rel
@@ -1013,6 +1656,7 @@ def capture_scope_snapshot(
         except OSError:
             continue
     return {
+        "snapshot_dir": SCOPE_SNAPSHOT_DIR,
         "files": files,
         "captured": captured,
         "sensitive": sensitive_file_hashes(run_cwd),
@@ -1207,8 +1851,7 @@ def write_policy_baseline(root: Path) -> dict[str, str]:
     payload = {"updated_at": now(), "hashes": hashes}
     path = policy_baseline_path(root)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(path, payload)
     except OSError:
         pass  # best-effort: the check degrades to the missing-baseline notice
     return hashes
@@ -1272,6 +1915,17 @@ def read_detached_exit_status(root: Path, run: dict[str, Any]) -> int | None:
         return None
 
 
+def recognized_quota(provider_error: dict[str, Any] | None) -> bool:
+    """Whether the recognized provider envelope is a quota exhaustion.
+
+    The typed envelope is authoritative on its own: recognized current nonzero
+    quota evidence classifies as a limit even when an existing initialized
+    policy predates the ``limit exhausted`` pattern, so no owner-side sync is
+    required. Callers keep their own exit and current-attempt gates.
+    """
+    return bool(provider_error and provider_error.get("kind") == "quota_exhausted")
+
+
 def detect_limit(log_text: str, backend: dict[str, Any]) -> bool:
     patterns = [
         str(item).lower() for item in backend.get("limit_patterns", LIMIT_WORDS)
@@ -1301,6 +1955,178 @@ def detect_auth_failure(log_text: str, backend: dict[str, Any]) -> bool:
     patterns = [str(item).lower() for item in backend.get("auth_patterns", AUTH_WORDS)]
     lowered = log_text.lower()
     return any(pattern in lowered for pattern in patterns)
+
+
+# the Devin CLI's terminal empty-response envelope, recorded from
+# devin 3000.14.30821. On this failure devin exits 1 with exactly this stderr:
+#
+#   Error: Agent error: The model ended its turn without a response. Send a
+#   message to continue.: {
+#     "cognition.ai/errorKind": "empty_response",
+#     "cognition.ai/retryable": true
+#   }
+#
+# Only a COMPLETE typed envelope counts, and only as the last terminal frame of
+# stderr: a truncated or embedded JSON mention, a fenced documentation example,
+# or an older empty-response frame superseded by another terminal error is not
+# this failure.
+_DEVIN_AGENT_ERROR_PREFIX = "Error: Agent error: "
+_FENCE_MARKER_RE = re.compile(r"^\s*```")
+
+
+def _terminal_agent_error_envelope(stderr_text: str) -> dict[str, Any] | None:
+    """JSON payload of the last unfenced ``Error:`` frame, or None.
+
+    The Devin CLI prints its terminal agent error as the last stderr frame, so
+    an earlier ``Error:`` line — including an older empty_response — is stale
+    evidence, and a frame inside a fenced code block is quoted documentation,
+    not the process's own report. The frame must carry a complete JSON object
+    and be the final stderr content; anything else stays unclassified.
+    """
+    in_fence = False
+    last_error_at = -1
+    offset = 0
+    for line in stderr_text.splitlines(keepends=True):
+        if _FENCE_MARKER_RE.match(line):
+            in_fence = not in_fence
+        elif not in_fence and line.startswith("Error:"):
+            last_error_at = offset
+        offset += len(line)
+    if last_error_at < 0:
+        return None
+    tail = stderr_text[last_error_at:]
+    line = tail.split("\n", 1)[0]
+    if not line.startswith(_DEVIN_AGENT_ERROR_PREFIX):
+        return None
+    brace = line.find("{")
+    if brace < 0:
+        return None
+    try:
+        payload, end = json.JSONDecoder().raw_decode(tail, brace)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or tail[end:].strip():
+        return None
+    return payload
+
+
+def detect_provider_error(stderr_text: str, backend: dict[str, Any]) -> dict[str, Any] | None:
+    """Bounded provider-error evidence for a nonzero-exit attempt.
+
+    Today this recognizes two envelopes, read from the attempt's stderr only —
+    stdout that merely prints a signature is not the provider's terminal
+    report:
+
+    - the Devin empty-response envelope above: a devin run can
+      end this way before any tool call or after finished edits and tests — an
+      absent final message proves nothing about the work in the worktree;
+    - the ZCode provider business-error frame below: the
+      observed weekly/monthly quota exhaustion arrives as
+      ``ProviderBusinessError: [1310][Weekly/Monthly Limit Exhausted...]`` and
+      matched no generic limit pattern, so the run previously read as a task
+      failure while a useful candidate already existed.
+
+    Returns ``{"kind", "source", ...}`` or None; envelope fields the provider
+    does not supply stay absent, and an unknown value stays explicitly unknown
+    (never an invented false). Callers gate the call on a nonzero exit and
+    keep their own precedence (quota and auth still classify first); provider
+    metadata is never a retry or fallback trigger.
+    """
+    command = Path(str(backend.get("command", ""))).name
+    if command == "devin":
+        envelope = _terminal_agent_error_envelope(stderr_text)
+        if envelope is None or envelope.get("cognition.ai/errorKind") != "empty_response":
+            return None
+        retryable = envelope.get("cognition.ai/retryable")
+        return {
+            "kind": "empty_response",
+            "retryable": retryable if isinstance(retryable, bool) else None,
+            "source": "devin_cli_stderr",
+        }
+    if command == "zcode":
+        return _zcode_provider_error(stderr_text)
+    return None
+
+
+_ZCODE_BUSINESS_ERROR_RE = re.compile(
+    r"^ProviderBusinessError: \[([^\]]*)\]\[([^\]]*)\]\[([^\]]*)\]"
+)
+_ZCODE_QUOTA_MESSAGE_RE = re.compile(r"limit exhausted", re.IGNORECASE)
+_ZCODE_RESET_RE = re.compile(
+    r"limit will reset at (?P<reset>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
+    r"(?P<timezone>\s*(?:Z|[+-]\d{2}:?\d{2}))?",
+    re.IGNORECASE,
+)
+
+
+def _zcode_provider_error(stderr_text: str) -> dict[str, Any] | None:
+    """Structured ZCode business-error evidence from stderr, or None.
+
+    Any well-formed ``ProviderBusinessError`` frame counts as the terminal
+    provider report; a message carrying the quota signature classifies as
+    ``quota_exhausted``, any other code stays ``provider_business_error`` so
+    the original code, message and request id are preserved without claiming
+    quota. The reset is recorded only when the message reports one, and its
+    timezone is the provider's text — UNKNOWN when absent.
+    """
+    envelope: dict[str, Any] | None = None
+    for line in stderr_text.splitlines():
+        match = _ZCODE_BUSINESS_ERROR_RE.match(line)
+        if match:
+            envelope = {
+                "code": match.group(1),
+                "message": match.group(2),
+                "request_id": match.group(3),
+            }
+    if envelope is None:
+        return None
+    reset_match = _ZCODE_RESET_RE.search(envelope["message"])
+    if reset_match:
+        envelope["reset"] = reset_match.group("reset")
+        reported_timezone = (reset_match.group("timezone") or "").strip()
+        envelope["reset_timezone"] = reported_timezone or "UNKNOWN"
+    kind = (
+        "quota_exhausted"
+        if _ZCODE_QUOTA_MESSAGE_RE.search(envelope["message"])
+        else "provider_business_error"
+    )
+    return {"kind": kind, **envelope, "source": "zcode_cli_stderr"}
+
+
+def provider_error_note(
+    name: str, provider_error: dict[str, Any], exit_code: int
+) -> str:
+    """Operator line for a run whose backend died on a provider error envelope."""
+    if provider_error.get("kind") == "empty_response":
+        retryable = provider_error.get("retryable")
+        hint = (
+            "retryable"
+            if retryable is True
+            else "not retryable" if retryable is False else "retryability unknown"
+        )
+        head = (
+            f"provider error on {name}: the model ended its turn without a response "
+            f"({provider_error.get('kind')}, {hint}, exit {exit_code}). "
+        )
+    else:
+        # non-empty-response envelopes keep their own evidence in
+        # the note. A quota_exhausted envelope normally stops in the
+        # quota_blocked branch before reaching this note; the generic shape
+        # stays truthful for any other business error and for direct callers.
+        head = f"provider error on {name} (exit {exit_code}"
+        if provider_error.get("code"):
+            head += f", provider code {provider_error['code']}"
+        if provider_error.get("message"):
+            head += f": {provider_error['message']}"
+        head += "). "
+    return (
+        f"{head}The "
+        "attempt may hold usable candidate work: inspect the run logs and "
+        "worktree. Keep the checkout and inspect lifecycle status. A retained candidate "
+        "still passes the configured verify and independent review before "
+        "acceptance; a fresh attempt launches under the owner-chosen model. "
+        "No automatic retry or verdict is taken from this."
+    )
 
 
 def backend_auth_fix(backend: dict[str, Any]) -> str:
@@ -1375,15 +2201,17 @@ def clear_backend_credentials(state: dict[str, Any], name: str) -> None:
     state.get("backend_credentials", {}).pop(name, None)
 
 
-def collect_run_log_paths(run: dict[str, Any], root: Path) -> list[Path]:
+def collect_run_log_paths(
+    run: dict[str, Any], root: Path, keys: tuple[str, ...] = ("stdout", "stderr")
+) -> list[Path]:
     paths: list[Path] = []
-    for key in ("stdout", "stderr"):
+    for key in keys:
         rel = run.get(key)
         if rel:
             path = Path(str(rel))
             paths.append(path if path.is_absolute() else root / path)
     for attempt in run.get("attempts", []):
-        for key in ("stdout", "stderr"):
+        for key in keys:
             rel = attempt.get(key)
             if rel:
                 path = Path(str(rel))
@@ -1392,8 +2220,8 @@ def collect_run_log_paths(run: dict[str, Any], root: Path) -> list[Path]:
     if run_dir:
         base = root / str(run_dir)
         if base.is_dir():
-            paths.extend(sorted(base.glob("*-stdout.log")))
-            paths.extend(sorted(base.glob("*-stderr.log")))
+            for key in keys:
+                paths.extend(sorted(base.glob(f"*-{key}.log")))
     seen: set[Path] = set()
     unique: list[Path] = []
     for path in paths:
@@ -1408,6 +2236,19 @@ def collect_run_log_paths(run: dict[str, Any], root: Path) -> list[Path]:
 def read_run_logs(run: dict[str, Any], root: Path, tail_chars: int = 8000) -> str:
     text = ""
     for path in collect_run_log_paths(run, root):
+        text += path.read_text(encoding="utf-8", errors="replace")[-tail_chars:]
+    return text
+
+
+def read_run_stderr(run: dict[str, Any], root: Path, tail_chars: int = 8000) -> str:
+    """Stderr-only tail of a run's logs.
+
+    The provider terminal envelope is a stderr signal; stdout that merely
+    prints the same signature is the attempt's own output, not the provider's
+    report. Classifiers of stderr envelopes must never see the merged stream.
+    """
+    text = ""
+    for path in collect_run_log_paths(run, root, keys=("stderr",)):
         text += path.read_text(encoding="utf-8", errors="replace")[-tail_chars:]
     return text
 
@@ -1468,18 +2309,53 @@ def analyze_supervision(
     log_text = read_run_logs(run, root)
     backend = backends.get(str(run.get("backend", "")), {})
     signals: list[str] = []
-    if log_text and detect_limit(log_text, backend):
-        signals.append("limit")
+    limit_exit = not backend.get("limit_requires_error") or run.get("exit_code") not in (None, 0)
+    # Same stderr boundary as terminal classification: once the
+    # provider's typed envelope reports the failure, a limit-looking line in
+    # ordinary worker stdout is not a usage-limit signal.
+    # Top-level streams belong to the current attempt, including a native
+    # continuation. Limit classification reads only those streams:
+    # attempts[] and the run-directory glob are history, which stays available
+    # to activity/blocked analysis and audit but can never re-block a healthy
+    # current attempt or refresh a cooldown from an ended one.
+    current_logs = {key: run.get(key) for key in ("stdout", "stderr")}
+    stderr_text = read_run_stderr(current_logs, root)
+    current_text = read_run_logs(current_logs, root)
+    provider_error = detect_provider_error(stderr_text, backend)
+    limit_text = stderr_text if provider_error else current_text
+    # No active attempt for limit supervision: while a live
+    # synchronous controller owns the run and the backend pid is absent or
+    # already dead (startup, fallback, post-exit before terminal save), the
+    # top-level streams identify an ENDED attempt. Its limit text is that
+    # attempt's fact — its owner classifies it at the terminal boundary — and
+    # a status sweep must never turn it into a live signal or re-arm a
+    # cooldown. Each owner key counts on its own (a dead owner cannot mask a
+    # live one), a live backend child keeps genuine current limit detection,
+    # and a dead controller restores ordinary recovery and classification.
+    controller_live = any(
+        isinstance(owner, int) and pid_alive(owner) is True
+        for owner in (
+            run.get("sync_controller_pid"),
+            run.get("native_resume_controller_pid"),
+        )
+    )
+    attempt_live = pid_alive(run.get("pid")) is True
+    no_active_attempt = controller_live and not attempt_live
+    if limit_text and limit_exit and not no_active_attempt:
+        if recognized_quota(provider_error):
+            limited = not detect_auth_failure(limit_text, backend)
+        else:
+            limited = detect_limit(limit_text, backend)
+        if limited:
+            signals.append("limit")
     if log_text and detect_blocked(log_text, policy):
         signals.append("blocked_on_user")
     idle_seconds = compute_idle_seconds(run, root)
     sup = supervision_config(policy)
     stall_timeout = int(sup.get("stall_timeout_seconds", 0) or 0)
-    # A live backend pid means the run is working even when its logs are silent
-    # (backends launch with --print and emit nothing until a clean exit), so log
-    # silence alone must never raise `stalled`. Only flag `stalled`
-    # when there is no log growth AND liveness cannot be confirmed (pid absent or
-    # already dead) — a genuinely stuck/abandoned process, not quiet progress.
+    # Output cadence varies by backend. Require both sustained silence and
+    # unconfirmed PID liveness for this signal. The recorded PID may belong
+    # to the detached wrapper. A live PID alone cannot prove progress.
     alive = pid_alive(run.get("pid"))
     if (
         stall_timeout > 0
@@ -1517,6 +2393,19 @@ def apply_supervision(
     return analysis
 
 
+@contextmanager
+def _backend_logs(
+    cwd: Path, stdout_path: Path, stderr_path: Path, stdout: IO[Any] | None, stderr: IO[Any] | None,
+    truncate_prepared: bool,
+) -> Iterator[tuple[IO[Any], IO[Any]]]:
+    # A rejected stream still belongs to the caller. Even close() can write to it.
+    out, err = prepare_backend_logs(
+        cwd, stdout_path, stderr_path, stdout, stderr, truncate_prepared=truncate_prepared,
+    )
+    with out, err:
+        yield out, err
+
+
 def wait_subprocess_with_supervision(
     command: list[str],
     *,
@@ -1528,12 +2417,14 @@ def wait_subprocess_with_supervision(
     stall_timeout: int,
     auto_stop: bool,
     env: dict[str, str] | None = None,
-    on_start: Callable[[int], None] | None = None,
+    on_start: Callable[[int], bool | None] | None = None,
+    prepared_stdout: IO[Any] | None = None,
+    prepared_stderr: IO[Any] | None = None,
+    truncate_prepared: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    with (
-        stdout_path.open("w", encoding="utf-8") as stdout,
-        stderr_path.open("w", encoding="utf-8") as stderr,
-    ):
+    with _backend_logs(
+        cwd, stdout_path, stderr_path, prepared_stdout, prepared_stderr, truncate_prepared,
+    ) as (stdout, stderr):
         process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -1543,8 +2434,9 @@ def wait_subprocess_with_supervision(
             text=True,
             env=env,
         )
-        if on_start is not None:
-            on_start(process.pid)
+        if on_start is not None and on_start(process.pid) is False:
+            process.kill()
+            return subprocess.CompletedProcess(command, process.wait(timeout=5))
         if prompt_input is not None and process.stdin is not None:
             process.stdin.write(prompt_input)
             process.stdin.close()
@@ -1582,18 +2474,24 @@ def run_attempt_capturing_pid(
     stdout_path: Path,
     stderr_path: Path,
     env: dict[str, str] | None = None,
-    on_start: Callable[[int], None] | None = None,
+    on_start: Callable[[int], bool | None] | None = None,
+    prepared_stdout: IO[Any] | None = None,
+    prepared_stderr: IO[Any] | None = None,
+    truncate_prepared: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run a waited backend attempt synchronously while exposing its child pid.
 
     Mirrors the old ``subprocess.run`` non-stall path but uses ``Popen`` so the
     backend pid can be persisted at launch; the call still blocks
-    until the process exits, so behaviour is otherwise unchanged.
+    until the process exits, so behaviour is otherwise unchanged. A caller may
+    hand over already-open log streams prepared inside its own guarded
+    prelaunch boundary: ownership transfers after pair validation and the
+    stream is used verbatim — never closed-and-reopened, so no second open can
+    fail after ownership was assumed.
     """
-    with (
-        stdout_path.open("w", encoding="utf-8") as stdout,
-        stderr_path.open("w", encoding="utf-8") as stderr,
-    ):
+    with _backend_logs(
+        cwd, stdout_path, stderr_path, prepared_stdout, prepared_stderr, truncate_prepared,
+    ) as (stdout, stderr):
         process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -1603,8 +2501,9 @@ def run_attempt_capturing_pid(
             text=True,
             env=env,
         )
-        if on_start is not None:
-            on_start(process.pid)
+        if on_start is not None and on_start(process.pid) is False:
+            process.kill()
+            return subprocess.CompletedProcess(command, process.wait(timeout=5))
         if prompt_input is not None and process.stdin is not None:
             process.stdin.write(prompt_input)
             process.stdin.close()
@@ -1635,7 +2534,8 @@ def build_resume_receipt(
     Captures what task was in flight, why it paused, whether files changed in the
     worktree, how many auto-resume attempts remain, and the justification for
     another Claude attempt — written into the run record so the decision is visible
-    in ``status --json`` and the run log before any re-launch.
+    in the stored receipt. To inspect retry timing, use ``status --json --current-attempt``
+    for resume_after, quota_window and resume_attempts_remaining.
     """
     justification = (
         "same packet + worktree, lease retained; quota/limit is a transient wait, "
@@ -1671,9 +2571,9 @@ def append_run_log_note(root: Path, run: dict[str, Any], message: str) -> None:
     path = Path(str(rel))
     target = path if path.is_absolute() else root / path
     try:
-        with target.open("a", encoding="utf-8") as handle:
+        with open_legacy_output(target, append=True) as handle:
             handle.write(f"\n[ai-task {now()}] {message}\n")
-    except OSError:
+    except (OSError, LifecycleError):
         pass
 
 
@@ -1862,16 +2762,18 @@ def collect_git_diff_summary(cwd: Path) -> str:
     return "\n\n".join(sections) if sections else "(no diff)"
 
 
-# --- Phase timing + prune helpers ---
-
-
 # Orchestration phases that have a CLI entry point and run AFTER the implement
 # run against an existing run record. The run's own wall-clock is
 # the implement phase; these are the overhead on top of it.
 ORCHESTRATION_PHASES = ("verify", "review", "verdict")
 
 
-def record_phase_timing(run: dict[str, Any], phase: str, started: str) -> None:
+def record_phase_timing(
+    run: dict[str, Any],
+    phase: str,
+    started: str,
+    provenance: dict[str, str] | None = None,
+) -> None:
     """Accumulate per-phase timing onto ``run["phase_timing"][phase]``.
 
     Each phase command (verify/review/verdict) runs AFTER the implement run, so
@@ -1900,12 +2802,31 @@ def record_phase_timing(run: dict[str, Any], phase: str, started: str) -> None:
     if not isinstance(cell, dict):
         cell = {"elapsed_seconds": 0.0, "runs": 0, "first_started_at": started}
         timing[phase] = cell
+    cell["intervals_partial"] = bool(cell.get("intervals_partial")) or (
+        len(cell.get("intervals", [])) < int(cell.get("runs", 0))
+        or (bool(cell.get("elapsed_seconds")) and not cell.get("intervals"))
+    )
     cell["elapsed_seconds"] = round(
         float(cell.get("elapsed_seconds", 0.0)) + elapsed, 3
     )
     cell["runs"] = int(cell.get("runs", 0)) + 1
     cell.setdefault("first_started_at", started)
     cell["last_finished_at"] = finished
+    # Keep exact invocation intervals for overlap-safe engagement measurement.
+    # The accumulated fields above retain their existing command-time contract.
+    if start_dt is not None and finish_dt is not None and finish_dt >= start_dt:
+        entry = {"started_at": started, "finished_at": finished}
+        if provenance:
+            bounded = {
+                key: str(value)
+                for key, value in provenance.items()
+                if key in _PHASE_PROVENANCE_FIELDS and value is not None
+            }
+            if bounded:
+                entry["provenance"] = bounded
+        cell.setdefault("intervals", []).append(entry)
+    else:
+        cell["intervals_partial"] = True
 
 
 def phase_overhead_components(
@@ -1950,20 +2871,60 @@ def phase_overhead_components(
     }
 
 
-def overhead_ratio_cell(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Scorecard/trend ``overhead_ratio`` cell from phase stamps.
+def post_worker_timing(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Calendar time after worker completion, without claiming active review."""
+    elapsed = 0.0
+    outside_cli = 0.0
+    measured = 0
+    missing = 0
+    partial = False
+    for run in runs:
+        try:
+            start = parse_iso_timestamp(run["finished_at"])
+            end = parse_iso_timestamp(run.get("completed_at") or run["verdict_at"])
+        except (KeyError, ValueError, TypeError, AttributeError):
+            missing += 1
+            continue
+        seconds = (end - start).total_seconds()
+        if seconds < 0:
+            missing += 1
+            continue
+        measured += 1
+        elapsed += seconds
+        partial |= not bool(run.get("completed_at"))
+        timing = run.get("phase_timing")
+        cli = 0.0
+        for phase in ORCHESTRATION_PHASES:
+            cell = timing.get(phase) if isinstance(timing, dict) else None
+            value = cell.get("elapsed_seconds") if isinstance(cell, dict) else None
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                partial = True
+                continue
+            cli += value
+        if cli > seconds:
+            partial = True
+        outside_cli += max(0.0, seconds - cli)
+    return {
+        "elapsed_seconds": round(elapsed, 3) if measured or not runs else None,
+        "outside_cli_seconds": round(outside_cli, 3) if measured or not runs else None,
+        "runs_measured": measured, "runs_unmeasured": missing,
+        "partial": partial or bool(missing),
+        "basis": "sum of per-attempt calendar intervals; includes external review, documentation and waits; overlapping runs are not de-duplicated",
+        "activity_attribution": "unmeasured",
+    }
 
-    ratio = (summed verify+review+verdict elapsed) / (summed implement elapsed),
-    over runs in the window that carry phase timing. Returns a measured cell with
-    the ratio + per-component seconds, marking any orchestration phase that never
-    recorded timing as ``unmeasured`` (the ratio is then ``partial``). A window
-    where no run has phase timing degrades to the legacy ``{"unmeasured": reason}``
-    so fully-legacy windows read exactly as before — never a wrong number.
+
+def overhead_ratio_cell(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Preserve the command-time ratio and expose its incomplete coverage.
+
+    review measures packet creation; external review is outside the CLI timer.
+    Post-worker calendar time is reported separately and is not active work time.
     """
     comp = phase_overhead_components(runs)
     if not comp["any_timing"]:
         return {
-            "unmeasured": "no phase timing (verify/review/verdict elapsed not recorded)"
+            "unmeasured": "no phase timing (verify/review/verdict elapsed not recorded)",
+            "post_worker": post_worker_timing(runs),
         }
     implement = float(comp["implement_seconds"])
     components: dict[str, Any] = {}
@@ -1982,7 +2943,11 @@ def overhead_ratio_cell(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "implement_seconds": round(implement, 3),
         "orchestration_seconds": round(orchestration, 3),
         "components": components,
-        "partial": partial,
+        # review times packet creation; the external review itself is not timed.
+        "partial": True,
+        "command_timing_partial": partial,
+        "scope": "cli_commands_only",
+        "post_worker": post_worker_timing(runs),
     }
     if implement <= 0:
         result["ratio"] = None
@@ -2002,18 +2967,240 @@ def clear_leases_for_run(state: dict[str, Any], run_id: str) -> None:
             leases.pop(task_id, None)
 
 
+def _compact_run_timing(run: dict[str, Any], run_id: str) -> dict[str, Any]:
+    record: dict[str, Any] = {"id": run_id}
+    for key in (
+        "task_id",
+        "status",
+        "verdict",
+        "verdict_at",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "completed_at",
+        "worker_started_at",
+        "worker_result_at",
+        "worker_receipt_at",
+        "worker_finished_at",
+        "worker_timing_version",
+        "in_session",
+        "quota_blocked_reason",
+        "exit_code",
+        "verify_profile",
+    ):
+        if run.get(key) is not None:
+            record[key] = run[key]
+    accepted_commit = run.get("accepted_commit")
+    if isinstance(accepted_commit, dict):
+        record["accepted_commit"] = {
+            key: accepted_commit[key]
+            for key in ("sha", "committed_at", "first_started_at", "calendar_seconds")
+            if key in accepted_commit
+        }
+    accepted_timing = run.get("accepted_timing")
+    if isinstance(accepted_timing, dict):
+        record["accepted_timing"] = {
+            key: copy.deepcopy(accepted_timing[key])
+            for key in (
+                "sha",
+                "run_ids",
+                "calendar_seconds",
+                "stage_calendar_seconds",
+                "workers",
+                "review_sessions",
+                "verify_recorded_command_seconds",
+                "verify_attempts",
+                "worker_local_checks",
+                "covered_seconds",
+                "overlap_seconds",
+                "uncovered_seconds",
+                "uncovered_classification",
+                "missing_evidence",
+                "wave_gate_timing",
+                "delivery_followup",
+            )
+            if key in accepted_timing
+        }
+    attempts = run.get("attempts")
+    if isinstance(attempts, list):
+        record["attempts"] = [
+            {
+                key: item[key]
+                for key in ("started_at", "finished_at", "resumed")
+                if key in item
+            }
+            for item in attempts
+            if isinstance(item, dict)
+        ]
+    review_sessions = run.get("review_sessions")
+    if isinstance(review_sessions, dict):
+        record["review_sessions"] = {
+            session_id: {
+                key: entry[key]
+                for key in (
+                    "started_at",
+                    "finished_at",
+                    "status",
+                    "revision",
+                    "source",
+                )
+                if key in entry
+            }
+            for session_id, entry in review_sessions.items()
+            if isinstance(entry, dict)
+        }
+    phase_timing = run.get("phase_timing")
+    if isinstance(phase_timing, dict):
+        phases: dict[str, Any] = {}
+        for phase, cell in phase_timing.items():
+            if not isinstance(cell, dict):
+                continue
+            compact = {
+                key: cell[key]
+                for key in (
+                    "elapsed_seconds",
+                    "runs",
+                    "first_started_at",
+                    "last_finished_at",
+                    "intervals_partial",
+                )
+                if key in cell
+            }
+            intervals = []
+            for item in cell.get("intervals") or []:
+                if not isinstance(item, dict):
+                    continue
+                interval = {
+                    "started_at": item.get("started_at"),
+                    "finished_at": item.get("finished_at"),
+                }
+                provenance = item.get("provenance")
+                if isinstance(provenance, dict):
+                    bounded = {
+                        key: str(value)
+                        for key, value in provenance.items()
+                        if key in _PHASE_PROVENANCE_FIELDS and value is not None
+                    }
+                    if bounded:
+                        interval["provenance"] = bounded
+                intervals.append(interval)
+            if intervals or "intervals" in cell:
+                compact["intervals"] = intervals
+            phases[phase] = compact
+        if phases:
+            record["phase_timing"] = phases
+    events = run.get("delivery_events")
+    if isinstance(events, dict):
+        projected_events = {}
+        for key, event in events.items():
+            if not isinstance(event, dict):
+                continue
+            projected = {
+                field: event[field]
+                for field in (
+                    "kind",
+                    "event_id",
+                    "action",
+                    "at",
+                    "sha",
+                    "started_at",
+                    "finished_at",
+                    "outcome",
+                    "exit_code",
+                    "command_hash",
+                    "classification",
+                    # the compact proof keeps the evidence contract of
+                    # an evidence-bearing check: what was retained, the tested
+                    # revision and the honest raw-output availability.
+                    "output_log",
+                    "output_retained",
+                    "output_expired",
+                    "tail_lines",
+                    "candidate_sha",
+                    "candidate_dirty",
+                    "candidate_dirty_after",
+                    "candidate_drifted",
+                    "execution_cwd",
+                )
+                if field in event
+            }
+            contract = event.get("contract")
+            if isinstance(contract, dict):
+                projected["contract"] = {
+                    field: copy.deepcopy(contract[field])
+                    for field in _WORKER_CHECK_CONTRACT_FIELDS
+                    if field in contract
+                }
+            projected_events[key] = projected
+        record["delivery_events"] = projected_events
+    observation = run.get("release_observation")
+    if isinstance(observation, dict):
+        record["release_observation"] = {
+            key: observation[key]
+            for key in ("mode", "confirmed_at")
+            if key in observation
+        }
+    provider_error = run.get("provider_error")
+    if isinstance(provider_error, dict):
+        record["provider_error"] = {
+            key: provider_error[key]
+            for key in ("kind", "retryable", "source", "exit_code", "stderr")
+            if key in provider_error
+        }
+    return record
+
+
 def remove_run_artifacts(
-    root: Path, state: dict[str, Any], run_id: str
+    root: Path,
+    state: dict[str, Any],
+    run_id: str,
+    *,
+    preserve_timing: bool = False,
 ) -> dict[str, Any] | None:
-    run = state.get("runs", {}).pop(run_id, None)
+    require_legacy(root)
+    run = state.get("runs", {}).get(run_id)
     if not run:
         return None
-    clear_leases_for_run(state, run_id)
     run_dir_rel = str(run.get("run_dir", "") or "")
     if run_dir_rel:
-        run_dir = (root / run_dir_rel).resolve()
+        from ai_task.artifacts import _safe_path
+
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id)
+            or run_dir_rel != f".ai-task/runs/{run_id}"
+        ):
+            raise ValueError("whole-run removal requires its exact managed run directory")
+        run_dir = _safe_path(root, run_dir_rel)
         if run_dir.is_dir():
             shutil.rmtree(run_dir)
+        elif run_dir.exists():
+            raise ValueError("whole-run removal requires a real directory")
+    state["runs"].pop(run_id)
+    if preserve_timing:
+        compact = _compact_run_timing(run, run_id)
+        # removing the run removes its raw check logs with it. The
+        # compact proof keeps the attribution and states the raw output's
+        # expiry explicitly instead of silently claiming retained output.
+        events = compact.get("delivery_events")
+        if isinstance(events, dict):
+            for event in events.values():
+                if (
+                    isinstance(event, dict)
+                    and event.get("output_retained")
+                    and event.get("output_log")
+                ):
+                    event["output_expired"] = True
+        state.setdefault("run_timing", {})[run_id] = compact
+    clear_leases_for_run(state, run_id)
+    remove_review_run(state, run_id)
+    try:
+        from ai_task.run_snapshots import delete_run_snapshot_ref
+
+        delete_run_snapshot_ref(root, run_id)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Explicit whole-run prune may leave a private ref for later repair;
+        # never broaden prune into forced Git metadata deletion.
+        pass
     return run
 
 
@@ -2097,6 +3284,7 @@ def select_prune_run_ids(
 def prune_old_cleanup_reports(
     root: Path, *, older_than: dt.timedelta, dry_run: bool
 ) -> list[str]:
+    require_legacy(root)
     cleanup_dir = app_path(root) / "cleanup"
     if not cleanup_dir.is_dir():
         return []

@@ -17,6 +17,8 @@ For **daily operations** (run backlog, status, pause, notes), load **`ai-task-te
 
 Do not require `.ai-task` for ordinary `AGENTS.md`, `BACKLOG.md`, Cursor command, or Claude Code skill workflows.
 
+When implementing directly, the maintainer is the executing agent responsible for effort selection, risky first-attempt preparation and rework response. Read the [shared delivery procedure](../ai-task-teamlead/reference.md#bounded-delivery-and-slowdown-response) before editing. It applies without an extra owner prompt or an orchestrated run; small local work keeps its short path. The teamlead owns those decisions when coordinating workers.
+
 ## Lean scope (required)
 
 Treat `ai-task` as a **lean orchestrator**, not a full teamlead platform. Intelligence stays in Cursor, Claude Code, or Codex CLIs. `ai-task` only routes backlog work, builds task packets, launches configured backends, and records run state.
@@ -44,10 +46,10 @@ Extend supervision only in scoped tasks (for example a task that adds one superv
 
 ## Operating Model
 
-- `BACKLOG.md` remains the human-readable source of truth for planned work.
+- Read each task from `backlog/tasks/<ID>.md` in a file store. Regenerate its `BACKLOG.md` index after changes. For an inline backlog, edit the task in `BACKLOG.md`.
 - `.ai-task/` is runtime state only: policies, task packets, run records, logs, inbox notes, cleanup metadata, and leases.
 - Agents receive small task packets, not the whole backlog, unless the user asks for broad planning.
-- The runtime owns process lifecycle: select, assign, start, pause, stop, resume, review, cleanup, and run status in `.ai-task/state.json`. Final backlog edits still come from agent output or the user.
+- Keep run state and leases consistent with the resource journal. Use the primary Git project with worktrees for ordinary v2 delivery. Check the mode with `ai-task lifecycle status` before a change.
 - Maintainer scope owns the `.ai-task/state.json` lock helper and write-safety behavior.
 - User notes during execution are first-class input. Record them, classify whether they affect queued, running, review, or future work, then adjust safely.
 
@@ -55,18 +57,17 @@ Extend supervision only in scoped tasks (for example a task that adds one superv
 
 When designing or implementing `ai-task`, cover these command families:
 
-- `init`: create opt-in `.ai-task` infrastructure for the current repo.
+- `init` creates a new project on request. Existing v2 projects return early. Keep legacy migration explicit and offline.
 - `plan`: parse backlog, apply priority policy, and prepare a batch.
 - `run`: launch one or more task packets through the runtime router.
-- `status`: report running, paused, failed, review, and completed runs (`--json` for teamlead); includes a compact `quota` object, with `available=false` and `reason` when the quota source is missing or stale.
+- `status --json` previews runs and backlog counts. It does not probe providers or reap workers. Test detailed text status and `quota status` separately.
 - `quota status`: report Claude subscription quota windows, used %, reset time, reserve stop line, and source freshness (`--json`); best-effort and read-only.
 - `quota refresh`: actively refresh `.ai-task/quota-snapshot.json` from configured headless live sources; no-op with a reason when no source is reachable.
 - `quota setup-statusline`: print or check Claude Code statusLine wiring. Default output explains mode choice and recommends `--global`; `--global` prints a repo-agnostic dispatcher snippet, `--project` prints the repo-local helper snippet, and `--check` stays repo-scoped.
 - `pause`, `stop`, `resume`: control active agents without losing run state.
 - `note`: append user input to the run inbox and decide whether to interrupt, defer, or route to review.
-- `review`: build review packet and `review-skills.json` from run diff; teamlead runs **ai-task-reviewer** in IDE/subagent (not a second headless `run`).
-- `cleanup`: audit-only list of stale runs; optional `--remove-worktrees` after merge.
-- `prune`: delete finished run dirs and state (`--yes`, `--older-than`, `--keep-last`, `--run-id`).
+- `review`: build review packet and `review-skills.json` from run diff; teamlead arranges independent review with **ai-task-reviewer** in a fresh context on the verified revision.
+- For v2 maintenance, test `housekeeping --phase wave --json` in a disposable project, including retention of unknown or active results. Ordinary v2 rejects the legacy `cleanup` and `prune` handlers.
 - `policy`: show or edit backend preference, fallback, batching, and review gates.
 - `watch`: tail run logs; optional `--follow`.
 - `self-test`: run built-in supervision pattern checks.
@@ -88,22 +89,25 @@ When the user asks to tune orchestration using real choices (not guesses):
 
 Do not auto-train on a single bad decision; look for patterns (≥3 similar bad outcomes).
 
-For discovery beyond analytics — what to audit or harden next — consult the standing audit-question catalog in `docs/audit-questions.md` when the profile clone keeps one (open rows are unprobed health-check questions; update statuses when you file or execute one).
+Record open audit questions in your fork and turn each reproducible issue into a task.
 
 In this repo, the reusable CLI entrypoint is `scripts/ai-task.py`, with wrappers at `scripts/ai-task.sh`, `scripts/ai-task.ps1`, and `bin/ai-task`.
 
-Code navigation: `scripts/ai-task.py` is a 27-line shim - sys.path bootstrap plus `from ai_task.cli import main`. Everything lives in the `scripts/ai_task/` package, and `ai_task` is the import surface (the facade re-exports every public name eagerly; there is no lazy fallback). Never import internals from the shim by path: that executes a second module object.
+The entrypoint calls `ai_task.cli.main`. Look up package exports in
+`scripts/ai_task/__init__.py`. Import any other helper from its defining
+module. Importing the entrypoint by path can execute it a second time.
 
 - `ai_task/backlog.py` - backlog parsing, DoR, provenance, rebuild invariants, risk gates
 - `ai_task/backlog_store.py` - the file-per-task store tool: `split`, `regenerate`, `check`, `rotate`, `guard`; CLI shim `scripts/backlog-store.py`
 - `ai_task/index_guard.py` - bundles the store modules into a consumer's TRACKED `scripts/backlog-index-guard.py`, plus its freshness check
 - `ai_task/scheduling.py` - eligibility, execution order, wave packing, batch sizing
 - `ai_task/runs.py` - launch, supervision, worktrees, phase timing, prune helpers
+- `ai_task/run_snapshots.py` - raw content-addressed run inputs, private tree refs, manifests, restore and bounded usage
 - `ai_task/quota.py` - quota windows, admission control, reservations, telemetry, calibration, and the Claude OAuth cluster (token load, usage fetch, refresh sources, `try_acquire_quota_reservation`)
 - `ai_task/decisions.py` - decision journal read AND write path: `operator_identity` + its cache, `new_decision_entry`, auto-log triggers, `apply_ingest_stub`, `enforce_risk_confirm`, analytics core (scorecard/trend/recurrence), parallel-override audit
 - `ai_task/analytics.py` - the `ai-task report` dashboard (networkx/numpy/plotly lazy; `scripts/analytics.py` is a thin shim)
 - `ai_task/policy.py` - TOML read/render/merge, policy sync
-- `ai_task/state.py` - state.json read AND write side: roots, JSON primitives, the cross-process `_state_lock` (fcntl/msvcrt) and `save_state`. Charter: imports nothing above `_shared`
+- `ai_task/state.py` - state.json read AND write side: roots, JSON primitives, the cross-process `_state_lock` (fcntl/msvcrt) and `save_state`. Keep the state layer on low-level helpers such as `_shared` and `project_mode`
 - `ai_task/init.py` - init template, stack detection, bootstrap manifests, profile root, statusline paths
 - `ai_task/verify.py` - verify profiles, pipefail runner, report writer
 - `ai_task/notify.py` - Telegram finalize outcome ping: config gates, sender, message builder
@@ -115,14 +119,24 @@ Code navigation: `scripts/ai-task.py` is a 27-line shim - sys.path bootstrap plu
 - `ai_task/packets.py` - handoff config, task-report contract, inbox notes, packet text and `generate_packet`
 - `ai_task/_shared.py` - tiny cross-domain primitives (`die`, `APP_DIR`, `app_path`, `now`, `pid_alive`)
 
-The facade `ai_task/__init__.py` re-exports every public name (tests import `ai_task` through `tests/ai_task_loader.py`).
+### Test a module change
+
+The kit omits the test suite and its loader. In a fork with your own tests,
+patch each namespace that uses the name, including imported aliases.
+Check both the implementation module and any callers that imported it.
+For a live check, run the installed CLI on a disposable project.
+
+The loader contract, survey and registry steps below apply only to a
+checkout that also supplies the matching test harness.
+
+The test loader imports `ai_task` and uses its explicit exports.
 
 Test patch contract (since the split into modules): tests patch through `patch_ai_task(name, ...)` from `tests/ai_task_loader.py`, never `mock.patch.object(at, "<name>", ...)` and never `at.<name> = ...`. The helper resolves the module that owns a name (functions via `__module__`, data globals via the `_DATA_GLOBAL_OWNERS` registry in the loader), patches every namespace carrying it, and raises `PatchTargetNotFound` when it resolves nowhere. `set_ai_task_global` / `reset_ai_task_globals` are the unscoped counterparts for setUp/tearDown seams. Only stdlib singletons the CLI imports (`at.shutil`, `at.subprocess`, `at.sys`, `at.urlrequest`) stay on plain `mock.patch.object`.
 
 Before moving a cluster OUT of the entrypoint, re-run the survey (AST-based, multiline-aware) and expect zero hits outside that stdlib list:
 
 ```bash
-python3 - <<'PY'
+python3 -c '
 import ast, pathlib
 STDLIB = {"shutil", "subprocess", "sys", "urlrequest", "urlerror", "os", "time", "json"}
 for p in sorted(pathlib.Path("tests").glob("*.py")):
@@ -136,7 +150,7 @@ for p in sorted(pathlib.Path("tests").glob("*.py")):
             if getattr(a0, "id", "") == "at" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
                 if node.args[1].value not in STDLIB:
                     print(f"{p}:{node.lineno} patch.object at.{node.args[1].value}")
-PY
+'
 ```
 
 Then move the code verbatim and retarget the registry entry for any data global in the cluster, in the same commit. `patch_targets` patches every loaded `ai_task` module whose globals carry the name, so a sibling module that from-imported it is covered too. The fail-loud resolution catches a missed or stale retarget; it cannot catch a live-but-wrong one, so classify each patching test by the chain it exercises before retargeting a name that several chains read.
@@ -150,7 +164,7 @@ Default backend policy:
 3. On Claude limit, cooldown per `[cooldown] default_seconds`; probe before reuse when cooldown expires.
 4. **Cursor backends** (`cursor_codex`, `cursor_auto`): sticky cooldown until `cooldown clear --force` (no timer auto-clear).
 5. Native Codex is enabled in new policies. Keep its workspace-write sandbox and noninteractive approval refusal separate from Claude permissions. Codex never uses Claude quota reservations or reset times; report unavailable telemetry and use its own limit/cooldown signals. Preserve old Agent: codex Cursor aliases during policy sync.
-6. In-session backends `claude_subagent` and `codex_subagent` have `in_session = true` and no command. `run` records the run and launches nothing; `worker-done` finalizes it through `finalize_detached_run`. Keep them out of auto routing and fallback orders, keep `run --wait` refused, keep pid-less in-session runs out of the orphan reaper and lease pruning, and keep `[executor]` values local on sync.
+6. In-session backends `claude_subagent` and `codex_subagent` have `in_session = true` and no command. `run` records the run and launches nothing; `worker-done` finalizes it through `finalize_detached_run`. Keep them out of auto routing and fallback orders, keep `run --wait` refused, keep pid-less in-session runs out of the orphan reaper and lease pruning, and keep `[executor]` values local on sync. `executor` resolves the current request, standing project choice, then default without size-driven questions. Policy `default` beats older journal rows; only `scope=project` journal choices fill an absent setting, and sync adopts them. `--named` is temporary. Missing `confirm` means false even for legacy `ask_above_tasks` policies; only explicit `confirm = true` asks. Keep selection provenance and host uncertainty visible, and never treat mode selection as vendor-switch or access authorization.
 7. Fallback is disabled by default. A wave pin suppresses substitution; the teamlead resolves it once with `pin auto` or an explicit backend. Apply the configured risk gate before a permitted fallback.
 
 Treat backend limits as recoverable state, not task failure. Record the limit signal, cooldown when known, selected fallback, and whether user approval was needed.
@@ -158,14 +172,40 @@ Detached runs can only fall back before launch when a backend command is unavail
 
 When changing policy fields, update `default_policy()` in `scripts/ai_task/policy.py` and the adoption instructions together. The template wins for `POLICY_TEMPLATE_SCALAR_PATHS` and Claude args. Routing orders and disabled-backend lists are kept whole as recipes; `routing.default_source` and the `[executor]` keys in `POLICY_LOCAL_CHOICE_PATHS` stay local even with `--force`. Older policies gain policy mode and an explicit legacy Codex alias on sync. Pattern lists append missing entries. Include new limit phrases in `LIMIT_WORDS` / `DEFAULT_LIMIT_PATTERNS`. Register nested sections in `POLICY_NESTED_TABLE_SECTIONS` so rendering preserves their tables.
 
+In v2, inspect `ai-task storage audit` and `ai-task lifecycle status`. Use `ai-task artifacts register` for declared outputs and `ai-task artifacts pin` for material to retain. Keep run inputs, final evidence and unique recovery data. Historical artifact audits, adoption, cleanup and snapshot restoration commands are unavailable in ordinary v2. Legacy projects are read-only.
+
+Keep unknown trees and recovery archives intact. Require evidence of ownership, content identity, purpose and retention authority before any decision. The historical `maintenance-archives` handlers cannot adopt or remove them in v2. Follow [planned windows](../../docs/ai-task.md#planning-storage-and-maintenance-windows) for supported housekeeping. Respect holds and reserve close operations for exclusive access.
+
+Test the installed CLI after plain init and after forward-only migration with
+nonempty history. Run two workers, Verify, independent review, integration,
+the wave window and a dependent task. Inspect paths and retention reasons
+again on repeat close. Historical handler tests do not establish CLI acceptance.
+
+Keep ordinary coding and checks in local Git worktrees. The private Mac writer trials test revocation only. Do not route ordinary work through them or treat a protected copy as authority over its source. Public v2 issuance alone does not run a worker.
+
+For a fresh ordinary v2 checkout, [test local acceptance](../../docs/ai-task.md#accepting-a-local-v2-commit) through `lifecycle host-candidate` and `lifecycle host-accept`. Keep the operator's external verification and review evidence bound to one exact fast-forward. Check for late writes after two close attempts. A host receipt must never pass the private release checks.
+
+For the [managed output trial](../../docs/ai-task.md#managed-outputs-on-an-isolated-mac), check the source, current output, journal and independent restoration after the first close. For a queue, compare the protected evidence and each current output across two fresh read-only repeats. Verify the rebuilt files outside the project. Require confirmed writer exit and sealed storage. Keep the trial on hold if any check is missing.
+
+Defer maintenance until the last accepted wave member or an explicit
+maintenance window. Check writer exclusion before release and wave capacity
+again at admission. A pressure warning never grants ownership.
+
+The next two paragraphs describe historical handlers for reading previous
+evidence and maintaining fixtures. Never invoke them on a live project.
+
+`housekeeping.py` composes those existing mechanisms for default legacy delivery: bounded legacy adoption, preserve-before-checkout-release and registered temporary cleanup share one deadline. Engagement start/report and safe complete/rework-retirement boundaries invoke it outside state locks held by their own transitions. Status stays read-only. Keep one compact outcome and continuation, suppress unchanged refusal notices and retain explicit retry barriers, including failed missing-checkout reconciliation. A refusal never blocks unrelated delivery or counts as a release. Operator cadence and host-independent walkthrough live in the teamlead references and delivery-wave playbook.
+
+Terminal checkout maintenance reuses `preservation.py` through `worktree_maintenance.py`. `cleanup --maintain`, `complete` and `complete --remove-worktree` preserve raw index/work/results even for apparently clean checkouts, then validate state, receipt identity and Git locks before native release. Keep ahead branches independently. Resume capture and removal progress before the bounded rotating scan. Count only actual maintenance attempts against `max_runs`; protected and inspection-blocked rows are skipped without consuming it. Persist a deferred actionable owner for the next pass and report scanned, skipped, resumed and pending work separately. Carry a bounded capture checkpoint across passes. Serialize maintenance with its separate nonblocking lock. Record the checkout owner before capture and its exact immutable restore record before deletion. Blocked attempts require inspection and explicit retry. Reconcile missing checkouts only after record/ref validation and absent Git registration. Preserve ignored results by default. Use `cleanup.keep_ignored` and per-run declarations to require a path or retain output inside an excluded cache. Preserve both cleanup opt-outs on forced sync. `verdict rework --retire-attempt` closes only a resolved inactive attempt. See [the checkout lifecycle](../../docs/ai-task.md#review-cleanup-and-prune).
+
 ## Claude quota policy
 
-Maintainer scope owns the `[quota]` policy block and the whole quota source layer in `scripts/ai_task/quota.py` - snapshot parsing, freshness, `quota_status`, the OAuth fetch cluster and headless `quota refresh` (all moved off the entrypoint). The `quota setup-statusline` wiring and the `quota status` shell stay in the entrypoint until the cli.py slice.
+Maintainer scope owns the `[quota]` policy block and the whole quota source layer in `scripts/ai_task/quota.py` - snapshot parsing, freshness, `quota_status`, the OAuth fetch cluster and headless `quota refresh` (all moved off the entrypoint). The `quota setup-statusline` wiring and the `quota status` shell live in `scripts/ai_task/cli.py`.
 
 - **Policy ownership.** `[quota]` defaults live in `default_policy()`: `enabled`, `reserve_percentage`, `near_limit_start_threshold_percentage`, `resume_margin_seconds`, `max_snapshot_age_seconds`, `refresh_enabled`, `refresh_on_dispatch`, `refresh_timeout_seconds`, `refresh_sources`, `snapshot_path`, and `[quota.reservations]` (`s/m/l/unknown_percentage`). Document operator-facing meaning in `docs/ai-task.md`, not just code comments.
 - **Policy sync rules.** All `[quota]` scalars are **local-wins** (operators tune reserve/threshold/reservations per repo); `policy sync` only *adds missing* keys and never overwrites a local value. Do **not** add quota keys to `POLICY_TEMPLATE_SCALAR_PATHS` unless a value must be force-upgraded across all repos. Nested `[quota.reservations]` merges key-by-key like any sub-table.
 - **Best-effort contract.** Quota is inert without a fresh source after refresh: never make delivery depend on it. A missing/stale/disabled/unreachable source must degrade to existing limit-pattern + `[cooldown]` behavior, and `status` must report quota `unavailable` rather than failing.
-- **Boundary — runtime routing, not a second brain.** Quota supervision *sources snapshots, reserves a budget, reports a stop line, and (in later tasks) waits for reset*. It must not estimate task cost by reasoning about the work, plan the backlog, or grow into an autonomous scheduler. Reservation percentages are pessimistic **estimates**, not cost prediction. Keep the intelligence in the vendor CLIs; `ai-task` only routes. Never invoke a nonconfigured external service or credential-backed source (for example `claude_oauth` / `ccquota`) from a status read.
+- **Boundary — runtime routing, not a second brain.** Quota supervision *sources snapshots, reserves a budget, reports a stop line, and waits for reset (the `waiting_quota` run state with auto-resume)*. It must not estimate task cost by reasoning about the work, plan the backlog, or grow into an autonomous scheduler. Reservation percentages are pessimistic **estimates**, not cost prediction. Keep the intelligence in the vendor CLIs; `ai-task` only routes. Never invoke a nonconfigured external service or credential-backed source (for example `claude_oauth` / `ccquota`) from a status read.
 - **Global settings must stay repo-agnostic.** Do not print repo-specific absolute helper paths for global settings. Use the dispatcher pattern (`scripts/ai-task-quota-statusline-dispatch.py` on PATH) for global `statusLine`, and keep `--project` explicitly repo-local with `--repo`.
 
 ## Task Packet
@@ -173,7 +213,7 @@ Maintainer scope owns the `[quota]` policy block and the whole quota source laye
 Each packet should include:
 
 - Task id, title, priority, size, dependencies, and selected backend policy.
-- Task context and DoD copied from `BACKLOG.md`.
+- Task context and DoD from the task file or inline backlog.
 - Scope boundaries, relevant files, and forbidden areas.
 - Required skills and project rules to load.
 - Verification expectations and review gates.
@@ -181,7 +221,7 @@ Each packet should include:
 
 ## Review Gates
 
-Trigger review when any of these are true:
+Ordinary v2 delivery requires independent review on the verified commit. Complete the review session and approve that revision before integration. Pass the integrated commit to `complete --accepted-commit`. Give the following changes extra scrutiny.
 
 - Public contracts, schemas, protocols, migrations, auth, security, or data boundaries change.
 - The diff is broad, touches tests heavily, or changes shared infrastructure.

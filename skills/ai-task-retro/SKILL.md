@@ -5,6 +5,8 @@ description: Interactive decision retrospective after a large ai-task batch — 
 
 # AI Task Retro
 
+Use the [retrospective setting](../ai-task-teamlead/reference.md#codex-model-and-effort-by-stage) when assigning Codex analysis. Keep the interview in this chat and distinguish measured usage from unknowns.
+
 You run an **interactive retrospective** on **teamlead judgment** after a large delivery batch. The user answers blocking questions; you end with improvement tasks (default: **ai-sdlc-local-kit** `BACKLOG.md`), retro reports in the **target repo**, and concrete skill/cli recommendations.
 
 ## Purpose (what this retro is for)
@@ -23,12 +25,12 @@ The decision journal captures **how the teamlead thinks**, not only what ran:
 
 | Repo | You read | You write |
 |------|----------|-----------|
-| **Target** (delivery project) | `.ai-task/decisions.jsonl`, `state.json`, factual reports | `decisions-YYYY-MM-retro.md/html`, `decision log --phase cross --choice retro_complete` |
+| **Target** (delivery project) | `.ai-task/decisions.jsonl`, `state.json`, factual reports | `decisions-YYYY-MM-retro.md/html`, `ai-task decision log --phase cross --choice retro_complete --reason "…"` |
 | **ai-sdlc-local-kit** (profile) | `BACKLOG.md`, skills | Improvement tasks under `## Retro improvements (YYYY-MM)`; one-line append to `docs/retro-lessons.md`; skill edits only when user confirms or task explicitly says so |
 
 If the user works from ai-sdlc-local-kit chat but retro targets another repo, use `--repo` or `cd` to that path for CLI and report paths. Improvement tasks still land in **ai-sdlc-local-kit** unless the user asks for target-repo backlog only.
 
-**Privacy:** when a retro/TCO/value-scorecard artifact reads another repo's `.ai-task` data into a **tracked** ai-sdlc-local-kit file (`BACKLOG.md`, `docs/*`, `tasks/*`), use **anonymized project ids** (`Project A/B/C`), never real repo names, infra hostnames, or home/user paths. Keep the numbers/methodology; anonymize the identity.
+**Privacy:** when a retro/TCO/value-scorecard artifact reads another repo's `.ai-task` data into a **tracked** ai-sdlc-local-kit file (`BACKLOG.md`, `docs/*`, `tasks/*`), use **anonymized project ids** (`Project A/B/C`), never real repo names, infra hostnames, or home/user paths. Keep the method. Use synthetic values in place of private measurements.
 
 ## Bootstrap (run before interview)
 
@@ -59,7 +61,7 @@ The factual report (`decisions-YYYY-MM.md` / `.html`) includes a **Journal credi
 
 `ai-task retro` prints a short credibility note when the same flags apply. Also watch manually:
 
-- Empty `run_ids` on most entries — the fix is the **ai-task-teamlead** Run-id linkage rule: plan/parallel rows backfilled with `--run-ids` at the W5 wave gate, delivery/verdict rows logged with `--run-ids`. Cite it as the corrective action, not only the symptom.
+- Missing or stale run links. Check the **Run-id linkage** section in `ai-task-teamlead/SKILL.md`. Pre-launch decisions may have empty `run_ids` or refer to older attempts. At W5 the teamlead appends separate plan and parallel decisions for the actual attempts, leaving the original records intact. Require explicit `--run-ids` for those rows and for delivery and verdict decisions.
 - Identical `reflection` text across entries
 - Only `phase=parallel` for a multi-phase batch
 - **`bad` only ever owner-sourced** — the teamlead never self-graded `bad`. Then `bad`-count measures *owner disagreement*, not call quality; an all-`good` self-graded journal is a smell to challenge, not a pass.
@@ -144,19 +146,19 @@ Each kind that occurred becomes one improvement task (for a skill rule or a CLI 
 | Signal | Load skill |
 |--------|------------|
 | Spike in `bad`, rework, escalate, or user describes incident | **lessons-learned** |
-| Routine tuning, smooth batch | **kaizen** |
+| Routine tuning, smooth batch | Use the retrospective steps above. Choose **kaizen** only if separately reviewed and installed. |
 | Session friction (not decisions.jsonl) | Mention **agent-retro** (`docs/ai-task-decisions.md`) |
 
 ## Deliverables (in order)
 
 1. **Backlog tasks (ai-sdlc-local-kit)** — **sdlc-backlog-add** or edit `BACKLOG.md`. Phase: `## Retro improvements (YYYY-MM)`. Each task: judgment quality, auto-hooks for anomalies, skill template, or product loop. Priority P2 unless urgent.
-   **Evidence apart from the rule.** When the fix is a change to a shared skill or the canon, the task text has two parts: "Улики" (evidence: the case with its numbers, file names, repositories, hosts) and "Правило" (the rule: the general wording without them, with placeholders where a form is needed). The DoD refers only to the rule. Values of a foreign layer (design-system sizes and thresholds, screen sizes, paths to an application's files) never move from the evidence into the skill: the skill sends the reader to their owner (the task, the vendored kit, the repository's `AGENTS.override.md`). See `docs/skill-authoring.md`, "What does not go into a skill".
+   **Anonymize evidence before tracking it.** Put the observation under “Улики”. Use project aliases, generic file labels and synthetic examples. Leave actual repository names, hosts, user paths, private counts and incident details out of tracked tasks and shared lessons. Keep raw evidence with the originating project. Under “Правило” write the reusable rule. The DoD checks that rule. See `docs/skill-authoring.md`.
 2. **Retro reports (target repo)** — both:
    - `.ai-task/reports/decisions-YYYY-MM-retro.md`
    - `.ai-task/reports/decisions-YYYY-MM-retro.html`
 3. **Summary** — new task ids, links to factual + retro reports (repo-relative markdown links), 1–3 skill/cli bullets.
 4. **Target repo** — `decision log --phase cross --choice retro_complete --reason "..."`.
-5. **Cross-repo lessons index (ai-sdlc-local-kit, mandatory)** — append **one line** to ai-sdlc-local-kit `docs/retro-lessons.md`, creating the file on first use (date, target repo, top lesson, filed task ids). Repo-local journals and reports are gitignored; this tracked index is the only place lessons aggregate across repos.
+5. **Cross-repo lessons index (ai-sdlc-local-kit, mandatory)** — append **one line** to ai-sdlc-local-kit `docs/retro-lessons.md`, creating the file on first use (date, anonymized project alias, general lesson, local task ids). Check Git exclusions before staging. Keep project journals and reports local.
 6. **Standing audit questions (ai-sdlc-local-kit, closing step)** — offer the owner 2–3 unexplored (`open`) questions from ai-sdlc-local-kit `docs/audit-questions.md` (skip this step while the profile clone has no such catalog); update statuses there for anything newly asked or filed during this retro (`open` → `filed TASK-ID` / `done TASK-ID`).
 7. **Project memory drop (optional)** — if the host project has Claude Code auto-memory (a `MEMORY.md` for the project), record the top lesson there so future sessions in that repo start with it. Skip silently when no auto-memory exists.
 

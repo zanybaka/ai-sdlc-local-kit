@@ -1,9 +1,14 @@
 """Packet and handoff domain for the ai-task CLI.
 
-Imports: ``_shared``, ``backlog`` (Task, parse_backlog, risk_gates),
-``verify`` (the web-e2e heuristic behind the skill handoff block), ``review``
-. Nothing imports this module inside the package; the
-command shells call it.
+Everything that turns a backlog task into the packet a backend receives, plus
+the task-report contract the release gate checks: handoff policy readers, the
+report path/existence helpers and their warnings, pending inbox notes, the
+packet body, and ``generate_packet`` (which keeps the rework inclusion
+intact - findings are kept, not consumed).
+
+Issuance and delivery timing use packet helpers alongside the command
+handlers. Packet construction consults project mode and the backlog,
+verification and review helpers.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from typing import Any
 
 from ai_task._shared import app_path
 from ai_task.backlog import Task, parse_backlog, risk_gates
+from ai_task.project_mode import require_workflow_writer, write_legacy_output
 from ai_task.review import (
     load_review_registry,
     packet_rework_block,
@@ -124,10 +130,11 @@ def backlog_flip_instruction(root: Path, task_id: str) -> str:
     if target == "`BACKLOG.md`":
         return f"Mark `- [x]` for this task in {target}"
     return (
-        f"Mark `- [x]` for this task in {target}, then regenerate the "
-        "BACKLOG.md index (`python scripts/backlog-store.py regenerate`, or "
-        "the vendored `.ai-task/scripts/backlog-store.py`) - never edit "
-        "BACKLOG.md by hand"
+        f"Mark `- [x]` for this task in {target}, then regenerate the index. "
+        "Set KIT to the absolute path of the kit checkout containing bin/ai-task. "
+        "From the assigned worktree root run "
+        "`python3 \"$KIT/scripts/backlog-store.py\" --repo . regenerate`. "
+        "Do not edit the generated BACKLOG.md by hand"
     )
 
 
@@ -157,7 +164,7 @@ def packet_skill_handoff_block(task: Task) -> str:
     return """
 ## Skills (web/UI)
 
-Load **playwright-skill** from the shared profile when available. Use it for browser automation, local E2E checks, and UI debugging during this task. For Python web UIs, also follow **dev-python-ui** and any framework skill it selects (Streamlit, Gradio, etc.).
+Load **playwright-skill** from the shared profile when available. Use it for browser automation, local E2E checks, and UI debugging during this task. For Python web UIs, follow the project’s own UI instructions and any installed framework skills.
 """
 
 
@@ -225,16 +232,18 @@ Review gates: {", ".join(gates) if gates else "none"}
 Implement exactly this task. Do not pick another backlog item.
 Follow root `AGENTS.md`, current repository rules, and the task DoD below.
 Update only files needed for this task, plus required docs and task artifacts.
+Before creating external results, use the primary project's results connection. Register each exact package or reserve and use results clone for isolated Git checks. Hand the coordinator ids and holds. Leave removal to guaranteed downtime.
+For native/CLI/SDK adapters, inspect the actual producer contract and use a small sanitized native fixture with producer version/source provenance in existing checks. Echo-only mocks do not establish native compatibility. Cover admission, actual readback and compensation where supported, sharing boundary cases across consumers. Name any unavailable live coverage.
 
 ## Backlog Block
 
 {task.block}
 {notes_block}{rework_block}{skill_handoff}## Required Handoff
 
-- Verification performed and result.
+- Verification performed and result. For a native adapter, name the producer version/source, fixture path, executed admission/readback/compensation cases and any live coverage gap.
 - A `Progress:` line under the task title: the date, DONE, and what was delivered and verified.
 - Task report `{report_rel}` only when there is something to keep beyond the Progress line, `CHANGELOG.md` and the commit: measurements, a live probe log, the reason for a decision.
-- {backlog_flip_instruction(root, task.id)}, and add a `CHANGELOG.md` entry when delivery is done (leave uncommitted; teamlead owns the git commit at W4 release).
+- {backlog_flip_instruction(root, task.id)}, and add a `CHANGELOG.md` entry when delivery is done (leave changes for the teamlead to commit before Verify and independent review).
 - Residual risks or blockers.
 - Explicit ADR decision note: create/update ADR if required, otherwise state `ADR not required` with the reason.
 """
@@ -250,12 +259,13 @@ def generate_packet(
     include_notes: bool = True,
     include_rework: bool = False,
 ) -> Path:
+    require_workflow_writer(root)
     packet_dir = app_path(root) / "packets"
-    packet_dir.mkdir(parents=True, exist_ok=True)
     path = packet_dir / f"{task.id}.md"
     notes = pending_inbox_notes(root, task.id, state) if include_notes else []
     rework = packet_rework_block(root, state, task.id) if include_rework else ""
-    path.write_text(
+    write_legacy_output(
+        path,
         packet_text(
             root,
             task,
@@ -264,6 +274,6 @@ def generate_packet(
             pending_notes=notes,
             rework_block=rework,
         ),
-        encoding="utf-8",
+        parents=True,
     )
     return path

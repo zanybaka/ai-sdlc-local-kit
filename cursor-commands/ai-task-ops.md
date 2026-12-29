@@ -6,7 +6,7 @@ Additional skills when relevant:
 - **sdlc-backlog-add** (file the incident/monitoring task in the target repo)
 - **lessons-learned** (structured post-mortem for sev1/sev2)
 - **ai-task-product** (when an ops task needs DoR shaping before delivery)
-- **kaizen** (preventive tuning after a recurring incident)
+- **ai-task-retro** for preventive tuning after a recurring incident
 
 ## Task
 

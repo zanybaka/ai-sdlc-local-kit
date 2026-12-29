@@ -13,12 +13,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
+from ai_task import project_mode
 from ai_task._shared import app_path, die, now
 from ai_task.backlog import (
     Task,
@@ -27,6 +29,11 @@ from ai_task.backlog import (
     parse_backlog_blocks,
     parse_task_files,
     risk_gates,
+)
+from ai_task.local_storage import (
+    decode_evidence,
+    read_local_regular_file,
+    require_local_metadata,
 )
 from ai_task.policy import read_config, read_policy
 from ai_task.quota import (
@@ -68,6 +75,249 @@ TREND_MIN_DELIVERED = 3
 
 
 IMPLICIT_RETRY_STATUSES = frozenset({"failed", "needs_review"})
+
+
+def _delivery_timestamp(value: Any) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return parse_iso_timestamp(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def released_task_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """First completed approval per task; a worker success is not a release."""
+    released: dict[str, dict[str, Any]] = {}
+    for run in runs:
+        if not isinstance(run, dict) or run.get("status") != "done" or run.get("verdict") != "approve":
+            continue
+        task_id = run.get("task_id")
+        completed = _delivery_timestamp(run.get("completed_at"))
+        finished = _delivery_timestamp(run.get("finished_at"))
+        if not isinstance(task_id, str) or not task_id.strip() or completed is None:
+            continue
+        if finished is not None and completed < finished:
+            continue
+        previous = released.get(task_id)
+        if previous is None or completed < _delivery_timestamp(previous["completed_at"]):
+            released[task_id] = run
+    return list(released.values())
+
+
+def _verdict_history(run: dict) -> list[dict]:
+    """Old runs can prove at most their last decision. Never infer one from a review."""
+    rows = run.get("verdict_history")
+    history = [r for r in rows if isinstance(r, dict) and r.get("verdict") in VERDICT_VALUES] if isinstance(rows, list) else []
+    if not history and run.get("verdict") in VERDICT_VALUES:
+        history.append({"verdict": run["verdict"], "at": run.get("verdict_at") or run.get("completed_at")})
+    return history
+
+
+def _verified_revision(run: dict) -> str | None:
+    receipt = run.get("verify_checkout_receipt")
+    checkout = receipt.get("checkout") if isinstance(receipt, dict) else None
+    revision = checkout.get("revision") if isinstance(checkout, dict) else None
+    return revision if isinstance(revision, str) else None
+
+
+def _review_context(run: dict, previous: dict, *, approved: str | None = None) -> tuple[dict, dt.datetime | None]:
+    """Compare the latest finished reviewer with the checkout Verify actually tested."""
+    def fields(value):
+        return value if isinstance(value, dict) else {}
+
+    verified = _verified_revision(run)
+    verify = fields(fields(run.get("phase_timing")).get("verify"))
+    tested_at = _delivery_timestamp(verify.get("last_finished_at"))
+    sessions = fields(run.get("review_sessions"))
+    # A standalone v2 approval already has an exact target from reviewed_candidate.
+    # Later reviews of other revisions cannot provide evidence for that approval.
+    # State preserves insertion order. Use it when command timestamps share a second.
+    finished = (
+        (stamp, index, key, item.get("revision"))
+        for index, (key, item) in enumerate(sessions.items())
+        if isinstance(item, dict) and item.get("status") == "finished"
+        and (not approved or item.get("revision") == approved)
+        and (stamp := _delivery_timestamp(item.get("finished_at"))) is not None
+    )
+    ended, _, session, reviewed = max(finished, default=(None, None, None, None))
+    if approved:
+        return {"revision": approved, "review_session": session}, ended
+    if not ended:
+        return {"revision": verified, "review_session": None}, tested_at
+    if verified and verified != reviewed:
+        # A fresh checkout and the preceding review can finish in the same second.
+        # Remember the conflicting input so a replay still selects the same evidence.
+        same_review = previous.get("review_session") == session
+        changed = previous.get("verify_revision", previous.get("revision")) != verified
+        newer = tested_at and tested_at > ended
+        tied = tested_at == ended and ((same_review and changed) or previous.get("older_review") == session)
+        if newer or tied:
+            return {"revision": verified, "review_session": None, "older_review": session}, tested_at
+        return {"revision": reviewed, "review_session": session, "verify_revision": verified}, ended
+    return {"revision": reviewed, "review_session": session}, ended
+
+
+def _record_verdict(run: dict, verdict: str, at: str, reflection: str, *, checkpoint: dict | None = None) -> None:
+    """Publish a decision with its run, under the existing verdict CAS."""
+    history = _verdict_history(run)
+    previous = history[-1] if history else {}
+    if checkpoint:
+        review = checkpoint["branches"]["independent_review"]
+        context = {"revision": checkpoint["revision"], "checkpoint_id": checkpoint["id"],
+                   "generation": checkpoint["generation"], "review_session": review.get("session_id"),
+                   "review_run": review.get("run_id")}
+        observed = _delivery_timestamp(review.get("finished_at"))
+    else:
+        approved = run.get("approved_revision") if verdict == "approve" else None
+        context, observed = _review_context(run, previous, approved=approved)
+    repeated = previous.get("verdict") == verdict
+    if "revision" in previous:
+        repeated = repeated and all(previous.get(key) == context.get(key)
+                                    for key in ("revision", "review_session", "checkpoint_id", "generation"))
+    else:
+        # Legacy decisions lack candidate identity. Require later evidence for a new return.
+        before = _delivery_timestamp(previous.get("at"))
+        if before and observed and before < observed:
+            repeated = False
+    if not repeated:
+        history.append({"verdict": verdict, "at": at, **context})
+    if not history[-1].get("reason") and reflection:
+        reason = reflection[:240].partition("\n")[0]
+        history[-1] = {**history[-1], "reason": reason,
+                       "finding_ids": sorted(set(re.findall(r"\b(?:F|CX)-[0-9]{3,8}\b", reason)))}
+    run.update(verdict=verdict, verdict_at=at, verdict_history=history)
+
+
+def delivery_health(
+    state: dict[str, Any], tasks: list[Task], *, as_of: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only delivery signals from existing run records, without live probes."""
+    as_of = as_of or dt.datetime.now(dt.timezone.utc)
+    raw = state.get("runs", {})
+    runs = [r for r in raw.values() if isinstance(r, dict) and r.get("status") != "dry_run"] if isinstance(raw, dict) else []
+    releases = [r for r in released_task_runs(runs) if _delivery_timestamp(r["completed_at"]) <= as_of]
+    known_tasks = {task.id: task for task in tasks}
+    by_task: dict[str, list[tuple[dict, dt.datetime | None, list[dict]]]] = {}
+    verdicts: list[tuple[dt.datetime, str]] = []
+    reworks = 0
+    partial = False
+    for run in runs:
+        task_id = run.get("task_id")
+        started = _delivery_timestamp(run.get("started_at") or run.get("created_at"))
+        if not isinstance(task_id, str) or not task_id:
+            partial = True
+            continue
+        if started is not None and started > as_of:
+            continue
+        # A returned --issue-only handoff has no worker start or decision.
+        # Keep it in attempts_total without making the next worker's age unknown.
+        if (run.get("status") == "superseded" and run.get("transition_id") and run.get("packet_resource")
+                and not run.get("workflow") and not run.get("verdict") and not run.get("verdict_history")
+                and started is None):
+            continue
+        history = []
+        by_task.setdefault(task_id, []).append((run, started, history))
+        events = _verdict_history(run)
+        if events != run.get("verdict_history", []):
+            partial = True
+        for event in events:
+            stamp = _delivery_timestamp(event.get("at"))
+            if stamp is None:
+                partial = True
+            elif stamp > as_of:
+                continue
+            else:
+                verdicts.append((stamp, event["verdict"]))
+            history.append(event)
+            reworks += event["verdict"] == "rework"
+        if started is None:
+            partial = True
+        if run.get("verdict") == "approve" and run.get("status") == "done" and _delivery_timestamp(run.get("completed_at")) is None:
+            partial = True
+    recent = sorted(verdicts, key=lambda pair: pair[0])[-6:]
+    waits = {"paused", "waiting_quota", "quota_blocked", "backend_unusable", "blocked", "waiting_input"}
+    observations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for task_id, attempts in by_task.items():
+        task = known_tasks.get(task_id)
+        if task is not None and (not task.is_open or task.agent == "human"):
+            continue
+        # Missing dates cannot establish order or a retry streak honestly.
+        if any(stamp is None for _, stamp, _ in attempts):
+            observations.append({"task_id": task_id, "elapsed_seconds": None, "phase": "unknown", "consecutive_reworks": None})
+            continue
+        ordered = sorted(attempts, key=lambda row: row[1])
+        latest, last_start, latest_history = ordered[-1]
+        completed = _delivery_timestamp(latest.get("completed_at"))
+        if latest.get("status") == "done" and latest.get("verdict") == "approve" and completed is not None and completed <= as_of:
+            continue
+        streak = 0
+        cycle_start = None
+        for _, stamp, history in ordered:
+            cycle_start = cycle_start or stamp
+            for event in history:
+                if event["verdict"] == "rework":
+                    cycle_start = cycle_start or stamp
+                    streak += 1
+                else:
+                    streak = 0
+                    cycle_start = None
+        cycle_start = cycle_start or last_start
+        last = latest_history[-1] if latest_history else {}
+        verdict = last.get("verdict")
+        approved = latest.get("approved_revision") if verdict == "approve" else None
+        # A subsequent Verify can move the run to a different candidate.
+        if approved and _verified_revision(latest) != approved:
+            approved = None
+        review, observed = _review_context(latest, last, approved=approved)
+        previous_at = _delivery_timestamp(last.get("at"))
+        fresh_review = review["review_session"] and not last.get("checkpoint_id") and (
+            not last or ("revision" in last and review["review_session"] != last.get("review_session"))
+            or (previous_at and observed and previous_at < observed)
+        )
+        status = latest.get("status")
+        supervision = latest.get("supervision")
+        blocked_on_user = isinstance(supervision, dict) and "blocked_on_user" in (supervision.get("signals") or [])
+        waiting = status in waits or blocked_on_user or verdict in {"defer", "escalate"}
+        phase = (
+            "blocked_on_user" if blocked_on_user else
+            str(verdict or status) if waiting else
+            "recovery" if status == "needs_recovery" else
+            "verify_failed" if latest.get("verify_status") == "failed" else
+            "review" if fresh_review else
+            "release" if verdict == "approve" else
+            "rework" if verdict == "rework" else
+            "implement" if status == "running" and not latest.get("finished_at") else
+            "review" if latest.get("review_packet") else "verify"
+        )
+        age = max(0.0, (as_of - cycle_start).total_seconds())
+        observations.append({
+            "task_id": task_id, "run_id": latest.get("id"), "backend": latest.get("backend"),
+            "phase": phase, "elapsed_seconds": round(age), "consecutive_reworks": streak,
+            "waiting": waiting,
+        })
+        if waiting:
+            continue
+        if streak >= 2:
+            warnings.append({
+                "code": "repeated_rework", "task_id": task_id, "run_id": latest.get("id"),
+                "message": f"{task_id}: {streak} consecutive reworks without release",
+                "recommendation": "Consolidate findings by cause and change the repair plan; remove redundant evidence work. Product only for a scope or metadata decision.",
+            })
+        if status in {"running", "needs_review", "needs_recovery"} and (as_of - last_start).total_seconds() >= 7200:
+            warnings.append({
+                "code": "long_unreleased_attempt", "task_id": task_id, "run_id": latest.get("id"),
+                "message": f"{task_id}: current attempt has lasted at least two hours (phase: {phase}); activity is not measured",
+                "recommendation": "Inspect the current stage and choose a concrete next action; this is not an idle-worker diagnosis or a reason for another acceptance gate.",
+            })
+    return {
+        "attempts_total": len(runs), "released_tasks_total": len(releases),
+        "reworks_total": reworks, "recent_verdict_count": len(recent),
+        "recent_rework_rate": round(sum(v == "rework" for _, v in recent) / len(recent), 4) if recent else None,
+        "tasks": observations, "warnings": warnings, "partial": partial,
+        "elapsed_basis": "calendar time across retries; explicit current waits suppress warnings, historical wait duration is not subtracted",
+    }
 
 
 def decisions_path(root: Path) -> Path:
@@ -310,11 +560,10 @@ def check_bulk_scenario_confirmed(
 ) -> tuple[bool, str]:
     """Return (ok, reason).
 
-    ok=True when a fresh delivery_scenario:* decision exists (within
-    max_stale_days, default policy [scenario] stale_days) — a fresh explicit
-    decision always wins. Otherwise, when policy [scenario] default names a
-    valid scenario id, ok=True with a one-line announcement.
-    ok=False with a human-readable reason otherwise.
+    Resolve routine delivery from a valid fresh decision, current policy or
+    conservative wave_full default. This compatibility helper checks scenario
+    selection only; it never grants risk/access approval or reconciles runs.
+    The teamlead handles request conflicts and recovery before dispatch.
     """
     if policy is None:
         policy = read_policy(root)
@@ -325,12 +574,8 @@ def check_bulk_scenario_confirmed(
         print(f"warning: {default_warning}", file=sys.stderr)
 
     choice, at_raw = find_latest_delivery_scenario(root)
-    if choice is None:
-        failure = (
-            "no delivery_scenario:* found in decisions.jsonl — run the scenario picker in teamlead first "
-            "(or skip with --no-bulk-check if the scenario is stored elsewhere)"
-        )
-    else:
+    failure = "no valid saved scenario"
+    if choice is not None:
         try:
             recorded_at = parse_iso_timestamp(at_raw or "")
         except Exception:  # noqa: BLE001 - best-effort timestamp read
@@ -341,19 +586,23 @@ def check_bulk_scenario_confirmed(
             age_days = (
                 dt.datetime.now(dt.timezone.utc) - recorded_at
             ).total_seconds() / 86400.0
-            if age_days <= max_stale_days:
+            if (
+                age_days <= max_stale_days
+                and choice.removeprefix("delivery_scenario:") in VALID_SCENARIO_IDS
+            ):
                 return True, f"confirmed ({choice}, recorded {at_raw})"
             failure = (
-                f"delivery_scenario:* is stale ({age_days:.0f}d old, limit {max_stale_days:.0f}d) — "
-                "re-run the scenario picker or mini-interview in teamlead "
-                "(or skip with --no-bulk-check if the scenario is still valid)"
+                f"saved scenario is stale or invalid ({age_days:.0f}d old, limit {max_stale_days:.0f}d)"
             )
     if default_id:
         return True, (
             f"running {default_id} (policy [scenario] default); "
             "say «настрой сценарий» to change"
         )
-    return False, failure
+    return True, (
+        f"running wave_full (conservative routine default; {failure}); "
+        'say "настрой сценарий" to change'
+    )
 
 
 def is_machine_decision(entry: dict[str, Any]) -> bool:
@@ -510,11 +759,8 @@ DEFAULT_SIBLING_MARKERS = (
     "root cause of",
     "re-drift",
 )
-# Rotated backlog archives (sdlc-backlog-rotate skill). AUDIT readers only —
-# recurrence_metrics and the analytics report merge these so delivered history
-# survives rotation. Delivery-path readers (`plan`,
-# `backlog-order`, `dor`) schedule from the active BACKLOG.md only and must
-# never read the archive. Overridable via policy [analytics] archive_glob.
+# The dashboard and recurrence metrics include rotated history.
+# Delivery checks archived completions. The archive_glob override applies to analytics only.
 DEFAULT_BACKLOG_ARCHIVE_GLOB = "backlog/archive/BACKLOG-*.md"
 
 # SLO default thresholds — override in policy [slo] section
@@ -760,13 +1006,16 @@ def decision_report_insights(
     }
 
 
-def decision_analytics(root: Path, *, since_days: int | None = None) -> dict[str, Any]:
+def decision_analytics(
+    root: Path, *, since_days: int | None = None, allow_partial: bool = True,
+) -> dict[str, Any]:
     """Aggregate the decision journal.
 
     Headline metrics (``pending``, ``by_phase``, ``by_choice``) cover operator
     judgment rows only; machine telemetry rows (``signals.auto``) are counted
     separately under ``machine``.
     """
+    runs = _analytics_runs(root, allow_partial=allow_partial)
     entries = read_decisions(root)
     if since_days is not None:
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=since_days)
@@ -845,14 +1094,15 @@ def decision_analytics(root: Path, *, since_days: int | None = None) -> dict[str
     except Exception:  # noqa: BLE001 - analytics must render without a policy
         policy = None
     delivery: dict[str, Any] | None = None
-    if (app_path(root) / "state.json").exists():
-        delivery = delivery_metrics(root, since_days=since_days)
+    if runs is not None:
+        delivery = delivery_metrics(root, since_days=since_days, _runs=runs)
         payload["delivery"] = delivery
         # per-engagement value scorecard (cost next to benefit).
         # Reuses the already-windowed delivery + journal entries so it costs no
         # extra state/journal read.
         payload["scorecard"] = value_scorecard(
             root,
+            _runs=runs,
             since_days=since_days,
             delivery=delivery,
             entries=entries,
@@ -864,6 +1114,7 @@ def decision_analytics(root: Path, *, since_days: int | None = None) -> dict[str
         # per-repo (this repo's state/journal) — see value_trend docstring.
         payload["value_trend"] = value_trend(
             root,
+            _runs=runs,
             since_days=since_days,
             entries=entries,
             policy=policy,
@@ -875,18 +1126,47 @@ def decision_analytics(root: Path, *, since_days: int | None = None) -> dict[str
     return payload
 
 
-def delivery_metrics(root: Path, *, since_days: int | None = None) -> dict[str, Any]:
-    state = load_state(root)
-    runs = state.get("runs", {})
-    if not isinstance(runs, dict):
-        runs = {}
+def _analytics_runs(root: Path, *, allow_partial: bool) -> list[dict[str, Any]] | None:
+    """Read historical rows for statistics only. Never return a writable state."""
+    from ai_task import runtime_state
+    from ai_task.state import load_state
+
+    if runtime_state.current() is not None:
+        return list(load_state(root)["runs"].values())
+    project_mode.require_legacy_mode(root, strict_registration=True)
+    path = app_path(root) / "state.json"
+    if allow_partial and not project_mode.present(path) and not project_mode.present(path.parent / "policy-hashes.json"):
+        return None
+    try:
+        info = require_local_metadata(path)
+        if info.st_nlink != 1:
+            raise project_mode.LifecycleError("state must be an unaliased regular file")
+        state = decode_evidence(
+            read_local_regular_file(path, project_mode.WORKTREE_PASS_BYTES, expected=info), max_entries=100000,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise project_mode.LifecycleError("unreadable project state, inspect state.json") from exc
+    runs = state.get("runs")
+    if allow_partial and isinstance(runs, dict):
+        rows = {key: run for key, run in runs.items() if isinstance(run, dict)}
+        if rows:
+            state["runs"] = rows
+    project_mode.validate_state_payload(state)
+    skipped = len(runs) - len(state["runs"])
+    if skipped:
+        print(f"warning: partial statistics, skipped {skipped} invalid run record(s)", file=sys.stderr)
+    return list(state["runs"].values())
+
+
+def delivery_metrics(
+    root: Path, *, since_days: int | None = None, _runs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     cutoff: dt.datetime | None = None
     if since_days is not None:
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=since_days)
     filtered: list[dict[str, Any]] = []
-    for run in runs.values():
-        if not isinstance(run, dict):
-            continue
+    runs = _runs if _runs is not None else _analytics_runs(root, allow_partial=True) or []
+    for run in runs:
         if cutoff is not None:
             ref = run_reference_time(run)
             if ref is None or ref < cutoff:
@@ -1021,7 +1301,7 @@ def engagement_quota_cost(
     """Sum high-confidence per-run quota deltas for the runs in an engagement.
 
     Consumes the SAME authoritative-per-run_id telemetry samples calibration
-    trusts. For each run in ``run_ids`` with a
+    trusts (Completion samples). For each run in ``run_ids`` with a
     sample: a high-confidence, non-partial sample with a usable observed delta
     contributes its delta; any other matched sample (partial / low-confidence /
     no delta) marks the cost ``partial`` because that run's spend is not fully
@@ -1068,6 +1348,7 @@ def value_scorecard(
     delivery: dict[str, Any] | None = None,
     entries: list[dict[str, Any]] | None = None,
     policy: dict[str, Any] | None = None,
+    _runs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Per-engagement value scorecard: cost next to benefit.
 
@@ -1077,33 +1358,25 @@ def value_scorecard(
     payload. Each cell is either a number or ``{"unmeasured": "<reason>"}`` —
     never a wrong number:
 
-    - ``tasks_delivered`` — runs completed in the window.
+    - ``tasks_delivered`` — distinct tasks first released by a completed approval
+      in the window, not implementation attempts.
     - ``gate_caught_reworks`` — verdicts == rework (the review/verdict gate's
       real catches, distinct from clean approves).
     - ``operator_interventions`` — judgment journal rows (machine auto-stubs
       excluded) with choice ``escalate`` / ``confirm_risk`` / ``override_*``.
-    - ``overhead_ratio`` — (summed verify+review+verdict elapsed) / (summed
-      implement elapsed) across the window's runs. The run's own
-      wall-clock (created→finished) is the implement phase; verify/review/verdict
-      are separate command invocations AFTER the run that stamp their elapsed
-      onto ``run["phase_timing"]`` (accumulated across rework repeats). Degrades
-      to ``unmeasured`` only for fully-legacy windows where no run carries phase
-      timing, and marks a never-run phase as a partial component.
+    - ``overhead_ratio`` — CLI command time / worker-phase elapsed. Review
+      packet creation does not time the external reviewer. The cell is partial
+      for total orchestration and exposes post-worker calendar time separately.
     - ``quota_cost`` — sum of high-confidence per-run quota deltas from the
       completion samples; ``partial`` when any matched run's cost is
       incomplete.
     """
-    state = load_state(root)
-    runs = state.get("runs", {})
-    if not isinstance(runs, dict):
-        runs = {}
+    runs = _runs if _runs is not None else _analytics_runs(root, allow_partial=True) or []
     cutoff: dt.datetime | None = None
     if since_days is not None:
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=since_days)
     window_runs: list[dict[str, Any]] = []
-    for run in runs.values():
-        if not isinstance(run, dict):
-            continue
+    for run in runs:
         if cutoff is not None:
             ref = run_reference_time(run)
             if ref is None or ref < cutoff:
@@ -1111,8 +1384,11 @@ def value_scorecard(
         window_runs.append(run)
 
     if delivery is None:
-        delivery = delivery_metrics(root, since_days=since_days)
-    tasks_delivered = int(delivery.get("runs_in_window", len(window_runs)))
+        delivery = delivery_metrics(root, since_days=since_days, _runs=runs)
+    tasks_delivered = sum(
+        1 for run in released_task_runs(runs)
+        if cutoff is None or _delivery_timestamp(run["completed_at"]) >= cutoff
+    )
     by_verdict = delivery.get("by_verdict", {})
     gate_caught = (
         int(by_verdict.get("rework", 0)) if isinstance(by_verdict, dict) else 0
@@ -1197,6 +1473,7 @@ def value_trend(
     entries: list[dict[str, Any]] | None = None,
     policy: dict[str, Any] | None = None,
     grain: str = "week",
+    _runs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """**Cross-repo vs per-repo (honest asymmetry).** Pooled telemetry carries a
     ``repo_id`` per sample, so the **cost** trend can be
@@ -1226,14 +1503,11 @@ def value_trend(
     this_repo = quota_telemetry_repo_id(root)
 
     # --- Benefit (per-repo): delivered + gate-caught + interventions, bucketed ---
-    state = load_state(root)
-    runs = state.get("runs", {})
-    if not isinstance(runs, dict):
-        runs = {}
-    # bucket key -> {delivered, reworks, run_ids}
+    runs = _runs if _runs is not None else _analytics_runs(root, allow_partial=True) or []
+    # Attempts follow their observation timestamp; releases follow completion.
     benefit: dict[str, dict[str, Any]] = {}
-    for run in runs.values():
-        if not isinstance(run, dict):
+    for run in runs:
+        if run.get("status") == "dry_run":
             continue
         ref = run_reference_time(run)
         if ref is None or (cutoff is not None and ref < cutoff):
@@ -1242,13 +1516,22 @@ def value_trend(
         cell = benefit.setdefault(
             key, {"delivered": 0, "reworks": 0, "run_ids": set(), "runs": []}
         )
-        cell["delivered"] += 1
         if str(run.get("verdict", "") or "").strip().lower() == "rework":
             cell["reworks"] += 1
         run_id = str(run.get("id") or "").strip()
         if run_id:
             cell["run_ids"].add(run_id)
         cell["runs"].append(run)
+
+    for run in released_task_runs(runs):
+        completed = _delivery_timestamp(run["completed_at"])
+        if cutoff is not None and completed < cutoff:
+            continue
+        cell = benefit.setdefault(
+            _trend_week_key(completed),
+            {"delivered": 0, "reworks": 0, "run_ids": set(), "runs": []},
+        )
+        cell["delivered"] += 1
 
     if entries is None:
         entries = read_decisions(root)
@@ -1346,6 +1629,7 @@ def value_trend(
             "grain": grain,
             "tasks_delivered": delivered,
             "gate_caught_reworks": reworks,
+            "attempts": len(b["runs"]),
             "operator_interventions": interventions,
             "overhead_ratio": overhead_ratio_cell(b["runs"]),
             "cost_by_repo": per_repo,
@@ -1357,7 +1641,7 @@ def value_trend(
             )
             buckets.append(bucket)
             continue
-        bucket["gate_catch_rate"] = round(reworks / delivered * 100, 2)
+        bucket["gate_catch_rate"] = round(reworks / len(b["runs"]) * 100, 2) if b["runs"] else None
         this_cost = per_repo.get(this_repo)
         if this_cost is not None:
             bucket["cost_per_delivered_task"] = {
@@ -1456,9 +1740,7 @@ def recurrence_metrics(
     active file taking precedence, so the delivered population survives
     sdlc-backlog-rotate instead of shrinking to the small active set. Unreadable
     archive files degrade gracefully to the readable subset (active-only in
-    the worst case) and are listed in ``archive_warnings``. Delivery-path
-    readers (``plan``, ``backlog-order``, ``dor``) stay active-only per the
-    archive policy.
+    the worst case) and are listed in ``archive_warnings``. Delivery checks both archive formats for dependencies and schedules active tasks only.
     """
     section = analytics_policy_section(policy)
     raw_markers = section.get("recurrence_markers")
@@ -2170,7 +2452,10 @@ def _scorecard_overhead_text(cell: Any) -> str:
     ratio = cell.get("ratio")
     orch = cell.get("orchestration_seconds")
     impl = cell.get("implement_seconds")
-    text = f"{ratio}× ({orch}s orchestration / {impl}s implement)"
+    text = f"{ratio}× ({orch}s CLI commands / {impl}s worker phase; external review not timed)"
+    post = cell.get("post_worker", {})
+    if post.get("elapsed_seconds") is not None:
+        text += f"; {post['elapsed_seconds']}s post-worker calendar time ({post.get('outside_cli_seconds')}s outside measured commands)"
     missing = [
         phase
         for phase, comp in (cell.get("components") or {}).items()
@@ -2178,6 +2463,8 @@ def _scorecard_overhead_text(cell: Any) -> str:
     ]
     if cell.get("partial") and missing:
         return f"{text} — partial (unmeasured: {', '.join(sorted(missing))})"
+    if cell.get("partial"):
+        return f"{text} (partial)"
     return text
 
 
@@ -2650,22 +2937,30 @@ h2 {{ font-size: 1.2rem; margin-top: 1.5rem; }}
 """
 
 
+def _write_decision_file(root: Path, path: Path, content: str) -> None:
+    """Recheck the coordinator after rendering and before each report or packet."""
+    def require_state() -> None:
+        project_mode.require_workflow_writer(root)
+        # The legacy guard allows a project without state or policy hashes.
+        # Reports require a complete snapshot even if state has just reappeared.
+        _analytics_runs(root, allow_partial=False)
+
+    if not project_mode.present(path.parent):
+        require_state()
+        path.parent.mkdir(exist_ok=True)
+    require_state()
+    project_mode.write_legacy_output(path, content)
+
+
 def write_factual_decision_reports(
     root: Path, analytics: dict[str, Any], *, since_days: int | None
 ) -> tuple[Path, Path]:
     report_dir = app_path(root) / "reports"
-    report_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
     md_path = report_dir / f"decisions-{stamp}.md"
     html_path = report_dir / f"decisions-{stamp}.html"
-    md_path.write_text(
-        format_decision_analytics_markdown(analytics, since_days=since_days),
-        encoding="utf-8",
-    )
-    html_path.write_text(
-        format_decision_analytics_html(analytics, since_days=since_days),
-        encoding="utf-8",
-    )
+    _write_decision_file(root, md_path, format_decision_analytics_markdown(analytics, since_days=since_days))
+    _write_decision_file(root, html_path, format_decision_analytics_html(analytics, since_days=since_days))
     return md_path, html_path
 
 

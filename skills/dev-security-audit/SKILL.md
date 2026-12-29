@@ -29,13 +29,31 @@ Pin the images by digest and record the version in the report. Run them read-onl
 | Scanner | Command shape | What it answers |
 |---|---|---|
 | gitleaks | `docker run --rm -v "$PWD:/repo" -w /repo <image> git --redact --no-banner --verbose /repo` | secrets in the whole git history |
-| Semgrep | `docker run --rm -v "$PWD:/src" -w /src <image> semgrep scan --config p/default --config p/javascript --config p/dockerfile --metrics=off .` | code and workflow weaknesses; adjust the rule sets to the stack |
+| Semgrep | see the working example below: read-only source mount, fresh output directory per run, JSON as the end product | code and workflow weaknesses; adjust the rule sets to the stack |
 | OWASP ZAP baseline | `docker run --rm -t <image> zap-baseline.py -t <url>` | passive findings of a running public site |
+
+Set `SEMGREP_IMAGE` to a project-approved full image reference. For example, use `export SEMGREP_IMAGE=semgrep/semgrep@sha256:4a34048c04fef049f71665047f074cffb00cc3d89482f965a5cd151d589237af` if that version matches your project. On an arm64 Mac also set `SEMGREP_PLATFORM=linux/amd64`, see the rules below.
+
+```sh
+out="$(mktemp -d "${TMPDIR:-/tmp}/semgrep-report.XXXXXX")" &&
+  docker run --rm ${SEMGREP_PLATFORM:+--platform=$SEMGREP_PLATFORM} \
+    -v "$PWD:/src:ro" -w /src -v "$out:/out" \
+    "${SEMGREP_IMAGE:?set the full digest-pinned image}" \
+    semgrep scan --config p/default --metrics=off \
+    --json --output /out/semgrep-report.json . &&
+  python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(not (isinstance(r["results"], list) and all(e.get("level") != "error" for e in r["errors"])))' \
+    "$out/semgrep-report.json" &&
+  printf '%s\n' "$out/semgrep-report.json"
+```
+
+The command mounts the checkout read-only and prints the path to a fresh report only after Semgrep exits successfully and the JSON has a results list and no entry of level `error`. Entries of level `warn` (a rule timeout, a parse error in a shell script) do not fail the run: list them in the report as skipped coverage. Keep the output directory with the audit artifacts. A failed scan may still write JSON with error entries. Record the failure and inspect that run's output before retrying.
 
 Rules for every run:
 
 - `--redact` on gitleaks always. A found value does not go into the report, the chat or a task.
-- Semgrep with `--metrics=off`, no login, no code upload.
+- Semgrep with `--metrics=off`, no login, no code upload, sources mounted read-only, and the fresh-directory JSON check above as the run's end product.
+- Pin the Semgrep image by full digest. Docker rejects the abbreviated form.
+- On an arm64 Mac run Semgrep as `linux/amd64` (`SEMGREP_PLATFORM=linux/amd64`, same digest). If the native image cannot execute the scanner, record the failure. Check the report before counting a run as successful and record which variant produced it.
 - ZAP baseline is passive. Do not run an active scan, and run it only against hosts the owner named.
 - Do not install anything on the host machine; Docker only.
 

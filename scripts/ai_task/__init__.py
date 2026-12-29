@@ -1,11 +1,9 @@
 """Facade for the ai-task internals.
 
-`scripts/ai-task.py` is a thin shim; everything lives in this package, split
-by domain. This module re-exports every public name eagerly so `ai_task` is
-the single import surface: tests reach it through `tests/ai_task_loader.py`,
-and the CLI shells live in `ai_task.cli`.
+The command shim calls `ai_task.cli`. This module re-exports selected names
+from the domain modules. Import other helpers from their defining modules.
 
-The stdlib singletons at the end of the import list are part of the test
+The re-exported stdlib singletons are part of the test
 surface (`at.shutil`, `at.subprocess`, `at.sys`, `at.urlrequest`,
 `at.urlerror`): tests patch attributes on those module objects directly.
 """
@@ -24,27 +22,52 @@ from urllib import request as urlrequest  # noqa: F401 (re-export)
 from ai_task import _shared as _shared
 from ai_task import analytics as analytics
 from ai_task import backlog as backlog
+from ai_task import candidate_seed as candidate_seed
 from ai_task import claude_settings as claude_settings
 from ai_task import cli as cli
 from ai_task import codex_review as codex_review
 from ai_task import decisions as decisions
 from ai_task import init as init
+from ai_task import issuance as issuance
 from ai_task import lifecycle as lifecycle
+from ai_task import mac_isolation as mac_isolation
 from ai_task import notify as notify
 from ai_task import packets as packets
 from ai_task import policy as policy
+from ai_task import project_mode as project_mode
 from ai_task import quota as quota
+from ai_task import resource_journal as resource_journal
+from ai_task import retention as retention
 from ai_task import review as review
+from ai_task import run_history as run_history
+from ai_task import run_snapshots as run_snapshots
 from ai_task import runs as runs
 from ai_task import scheduling as scheduling
 from ai_task import state as state
+from ai_task import state_files as state_files
+from ai_task import usage as usage
 from ai_task import verify as verify
+from ai_task import writer_barrier as writer_barrier
+from ai_task import zcode as zcode
 from ai_task._shared import (  # noqa: F401 (facade re-exports)
     APP_DIR,
     app_path,
     die,
     now,
     pid_alive,
+)
+from ai_task.accepted_successors import (  # noqa: F401 (facade re-exports)
+    accepted_successor_audit,
+    maintain_accepted_successors,
+)
+from ai_task.artifacts import (  # noqa: F401 (facade re-exports)
+    artifact_audit,
+    artifact_command,
+    artifact_prune_keep_reason,
+    artifact_prune_keep_reasons,
+    register_artifact,
+    register_scope_artifacts,
+    registered_temporary_root,
 )
 from ai_task.backlog import (  # noqa: F401 (facade re-exports)
     BENIGN_RISK_COMPOUNDS,
@@ -90,6 +113,13 @@ from ai_task.backlog import (  # noqa: F401 (facade re-exports)
     task_has_metadata_line,
     task_metadata,
 )
+from ai_task.candidate_seed import (  # noqa: F401 (facade re-exports)
+    apply_candidate_seed,
+)
+from ai_task.capture_refs import (  # noqa: F401 (facade re-exports)
+    inspect_capture_refs,
+    resolve_capture_ref,
+)
 from ai_task.claude_settings import (  # noqa: F401
     CLAUDE_SETTINGS_CANARY_CONTROL,
     CLAUDE_SETTINGS_CANARY_ENV,
@@ -126,7 +156,10 @@ from ai_task.cli import (  # noqa: F401
     decision_reflect_cmd,
     decision_result_cmd,
     dor_cmd,
+    engagement_cmd,
     executor_cmd,
+    housekeeping_cmd,
+    index_preflight_cmd,
     init_repo,
     main,
     maybe_refresh_quota_for_dispatch,
@@ -136,6 +169,7 @@ from ai_task.cli import (  # noqa: F401
     pause_run,
     plan,
     policy_cmd,
+    project_outputs_cmd,
     prune_runs,
     quota_calibrate_cmd,
     quota_cmd,
@@ -147,22 +181,34 @@ from ai_task.cli import (  # noqa: F401
     quota_setup_statusline_check,
     quota_setup_statusline_cmd,
     quota_stats_cmd,
+    release_cmd,
     report_cmd,
     resume_run,
     retro_cmd,
+    review_session_cmd,
     run,
+    run_history_cmd,
     scenario_check_cmd,
     self_test_cmd,
     self_test_supervision,
     signal_run,
+    state_files_cmd,
     status,
     statusline_settings_command,
+    storage_cmd,
     supersede_run,
+    usage_cmd,
     verdict_cmd,
     verify_cmd,
     wait_runs,
     watch_run,
+    wave_checkpoint_cmd,
+    worker_check_cmd,
+    worker_check_contract_packet_block,
     worker_done_cmd,
+    worker_event_cmd,
+    worker_timing_packet_block,
+    worktree_restore,
 )
 from ai_task.codex_review import (  # noqa: F401
     CODEX_REVIEW_END,
@@ -224,6 +270,7 @@ from ai_task.decisions import (  # noqa: F401 (facade re-exports)
     decision_wave_key,
     decisions_path,
     decisions_settings,
+    delivery_health,
     delivery_metrics,
     detect_parallel_plan_override,
     enforce_risk_confirm,
@@ -252,6 +299,7 @@ from ai_task.decisions import (  # noqa: F401 (facade re-exports)
     propose_decision_ingest_stubs,
     read_decisions,
     recurrence_metrics,
+    released_task_runs,
     resolve_decision_run_ids,
     retro_journal_credibility_note,
     retro_packet_text,
@@ -266,6 +314,43 @@ from ai_task.decisions import (  # noqa: F401 (facade re-exports)
     value_trend,
     write_decisions,
     write_factual_decision_reports,
+)
+from ai_task.delivery_timing import (  # noqa: F401 (facade re-exports)
+    WAVE_CHECKPOINT_BRANCHES,
+    WAVE_CHECKPOINT_STATUSES,
+    WAVE_CHECKPOINT_TERMINAL,
+    WORKER_CHECK_CLASSIFICATIONS,
+    accepted_stage_timing,
+    checkpoint_for_run,
+    classify_worker_command,
+    confirm_local_only_release,
+    delivery_followup_timing,
+    record_delivery_event,
+    record_review_session,
+    record_wave_checkpoint_branch,
+    record_wave_checkpoint_review,
+    record_wave_checkpoint_verdict,
+    result_receipt_interval,
+    result_receipt_provenance,
+    start_wave_checkpoint,
+    wave_checkpoint_delivery_stage,
+    wave_checkpoint_view,
+    wave_checkpoint_views,
+    worker_check_broad_message,
+    worker_check_contract,
+)
+from ai_task.engagement import (  # noqa: F401 (facade re-exports)
+    engagement_command,
+    engagement_path,
+    engagement_snapshot,
+    start_engagement,
+)
+from ai_task.housekeeping import (  # noqa: F401 (facade re-exports)
+    automatic_housekeeping,
+    housekeeping_pass,
+)
+from ai_task.index_preflight import (  # noqa: F401 (facade re-exports)
+    index_preflight,
 )
 from ai_task.init import (  # noqa: F401 (facade re-exports)
     BACKLOG_STORE_CLI,
@@ -295,6 +380,7 @@ from ai_task.init import (  # noqa: F401 (facade re-exports)
     git_exclude_path,
     gitignore_app_lines,
     legacy_bootstrap_copies,
+    lint_runtime_advisories,
     load_own_remotes,
     missing_bootstrap_docs,
     missing_bootstrap_scripts,
@@ -311,8 +397,10 @@ from ai_task.init import (  # noqa: F401 (facade re-exports)
     stored_ownership,
     tracked_app_files,
 )
+from ai_task.legacy_artifacts import (  # noqa: F401 (facade re-exports)
+    adopt_legacy_artifacts,
+)
 from ai_task.lifecycle import (  # noqa: F401
-    _apply_sensitive_guard_at_finalize,
     acquire_task_lease,
     apply_scope_guard_at_finalize,
     apply_worker_report,
@@ -344,6 +432,19 @@ from ai_task.lifecycle import (  # noqa: F401
     routing_task_for_status,
     status_summary,
     telemetry_diffstat_summary,
+)
+from ai_task.local_storage import (  # noqa: F401 (facade re-exports)
+    require_local_git,
+    require_local_metadata,
+    require_local_tree,
+    require_local_worktree,
+)
+from ai_task.mac_isolation import run_isolated as run_isolated
+from ai_task.maintenance_archives import (  # noqa: F401 (facade re-exports)
+    clean_maintenance_archive,
+    maintenance_archive_audit,
+    maintenance_archive_command,
+    register_maintenance_archive,
 )
 from ai_task.notify import (  # noqa: F401
     _TELEGRAM_DIR,
@@ -415,6 +516,7 @@ from ai_task.policy import (  # noqa: F401 (facade re-exports)
     POLICY_TEMPLATE_SCALAR_PATHS,
     POLICY_TOP_SECTION_ORDER,
     QUOTA_POOLS,
+    STORAGE_BUDGET_DEFAULTS,
     ModelOverrideSync,
     PolicyDriftEntry,
     apply_claude_sandbox_stacks,
@@ -422,6 +524,7 @@ from ai_task.policy import (  # noqa: F401 (facade re-exports)
     apply_model_overrides,
     args_model,
     args_with_model,
+    args_with_single_model,
     backend_quota_pool,
     bundled_template_policy,
     claude_permission_mode_report,
@@ -465,6 +568,15 @@ from ai_task.policy_edit import (  # noqa: F401 (facade re-exports)
     PolicyEditError,
     edit_policy_text,
     fallback_note,
+)
+from ai_task.preservation import (  # noqa: F401 (facade re-exports)
+    preserve_run_worktree,
+    restore_preserved_worktree,
+)
+from ai_task.project_outputs import (  # noqa: F401 (facade re-exports)
+    maintain_project_outputs,
+    project_output_audit,
+    publish_project_output,
 )
 from ai_task.quota import (  # noqa: F401 (facade re-exports)
     CLAUDE_CREDENTIAL_PATHS,
@@ -579,6 +691,12 @@ from ai_task.quota import (  # noqa: F401 (facade re-exports)
     try_acquire_quota_reservation,
     write_quota_refresh_state,
 )
+from ai_task.resume_plan import resume_plan_cmd as resume_plan_cmd
+from ai_task.retention import (  # noqa: F401 (facade re-exports)
+    RunRetention,
+    accepted_run,
+    run_retention_state,
+)
 from ai_task.review import (  # noqa: F401
     CONTRACT_REVIEW_KEYWORDS,
     KNOWN_PLUGIN_SKILLS,
@@ -610,6 +728,27 @@ from ai_task.review import (  # noqa: F401
     task_context_names_unknown_stack,
     task_risk_class,
 )
+from ai_task.review_queue import (  # noqa: F401
+    enqueue_review_run,
+    reconcile_review_queue,
+    remove_review_run,
+)
+from ai_task.run_history import (  # noqa: F401 (facade re-exports)
+    adopt_run_history_policy,
+    run_history_audit,
+    run_history_command,
+    run_history_config,
+    run_history_maintain,
+)
+from ai_task.run_snapshots import (  # noqa: F401 (facade re-exports)
+    capture_run_snapshot,
+    delete_run_snapshot_ref,
+    load_run_snapshot,
+    publish_run_snapshot,
+    read_run_snapshot_file,
+    restore_run_snapshot,
+    snapshot_usage,
+)
 from ai_task.runs import (  # noqa: F401 (facade re-exports)  # noqa: F401
     ACTIVE_WAIT_RUN_STATUSES,
     AGENT_BACKEND_ORDER,
@@ -638,6 +777,7 @@ from ai_task.runs import (  # noqa: F401 (facade re-exports)  # noqa: F401
     WORKER_OUTCOMES,
     WORKER_REPORT_SCHEMA,
     WORKER_REPORT_SCHEMA_FILE,
+    _create_worktree_process,
     _supervision_poll_interval_seconds,
     agent_preferred_backends,
     analyze_supervision,
@@ -674,6 +814,7 @@ from ai_task.runs import (  # noqa: F401 (facade re-exports)  # noqa: F401
     detect_auth_failure,
     detect_blocked,
     detect_limit,
+    detect_provider_error,
     emit_wait_runs_json,
     enrich_signals_with_predictions,
     executor_choice,
@@ -701,14 +842,17 @@ from ai_task.runs import (  # noqa: F401 (facade re-exports)  # noqa: F401
     planned_worktree,
     policy_baseline_hashes,
     policy_baseline_path,
+    post_worker_timing,
     prepare_run_worktree,
     primary_backend_names,
     print_wait_run_rows,
+    provider_error_note,
     prune_old_cleanup_reports,
     quota_resume_attempts_used,
     read_detached_exit_status,
     read_policy_baseline,
     read_run_logs,
+    read_run_stderr,
     record_phase_timing,
     release_run_worktree,
     remove_run_artifacts,
@@ -734,6 +878,7 @@ from ai_task.runs import (  # noqa: F401 (facade re-exports)  # noqa: F401
     wait_run_row,
     wait_run_rows,
     wait_subprocess_with_supervision,
+    worktree_creation_inventory,
     worktree_dirty_paths,
     worktree_keep_reason,
     worktrees_enabled,
@@ -783,6 +928,7 @@ from ai_task.scheduling import (  # noqa: F401 (facade re-exports)
 )
 from ai_task.state import (  # noqa: F401 (facade re-exports)
     DEFAULT_STATE_LOCK_TIMEOUT_SECONDS,
+    RUN_OWNERSHIP_TOMBSTONES_KEY,
     STATE_LOCK_POLL_SECONDS,
     STATE_LOCK_TIMEOUT_ENV,
     STATE_META_BASE_KEY,
@@ -793,6 +939,7 @@ from ai_task.state import (  # noqa: F401 (facade re-exports)
     _state_lock,
     _state_lock_timeout_seconds,
     _write_json_atomic,
+    clear_run_ownership_field,
     default_state,
     load_state,
     read_json,
@@ -804,9 +951,31 @@ from ai_task.state import (  # noqa: F401 (facade re-exports)
     state_path,
     write_json,
 )
+from ai_task.state_files import (  # noqa: F401 (facade re-exports)
+    adopt_alternate_state,
+    alternate_state_audit,
+    discard_alternate_state,
+    require_safe_state_ownership,
+    state_files_command,
+)
+from ai_task.storage import (  # noqa: F401 (facade re-exports)
+    storage_audit,
+    storage_command,
+)
+from ai_task.usage import (  # noqa: F401 (facade re-exports)
+    USAGE_MAX_BYTES,
+    USAGE_MAX_ROWS,
+    USAGE_STAGES,
+    capture_worker_usage,
+    parse_native_usage,
+    record_usage,
+    usage_report,
+)
 from ai_task.verify import (  # noqa: F401 (facade re-exports)
     NESTED_PIPE_WRAPPER_SHELLS,
+    PIPE_OUTPUT_SHORTENERS,
     WEB_UI_VERIFY_KEYWORDS,
+    WORKER_CHECK_PIPE_MODES,
     nested_shell_pipe_command,
     pipefail_shell,
     resolve_verify_profile,
@@ -817,5 +986,27 @@ from ai_task.verify import (  # noqa: F401 (facade re-exports)
     verify_profiles,
     verify_settings,
     warn_nested_shell_pipes,
+    worker_check_pipe_mode,
+    worker_check_pipe_verdict,
     write_verify_report,
+)
+from ai_task.worktree_cache import (  # noqa: F401 (facade re-exports)
+    begin_cache_preparation,
+    cache_recipe,
+    maintain_worktree_caches,
+    publish_cache_preparation,
+)
+from ai_task.worktree_maintenance import (  # noqa: F401 (facade re-exports)
+    maintain_worktrees,
+    retire_rework_attempt,
+)
+from ai_task.zcode import (  # noqa: F401 (facade re-exports)
+    ZCODE_HOME_NAME,
+    ZCODE_SEED_FILES,
+    capture_json_response,
+    cleanup_zcode_home,
+    zcode_run_env,
+    zcode_seed_home,
+    zcode_selection_problem,
+    zcode_setup_problem,
 )

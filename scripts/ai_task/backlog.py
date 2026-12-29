@@ -18,7 +18,7 @@ from typing import Any
 
 from ai_task._shared import die
 
-# Checkbox states. ``c`` is the negative terminal added by work
+# Checkbox states. ``c`` is the negative terminal: work
 # that was dropped, not paused. It is ONE marker, not one per reason - duplicate
 # and won't-fix are written on the required ``Canceled:`` line instead of each
 # earning a checkbox, because every extra done-like state has to be taught to
@@ -50,14 +50,14 @@ RISK_WORDS = (
     "trust boundary",
     "data boundary",
 )
-# phrases that contain a risk word but are benign (an error-mapping,
+# Phrases that contain a risk word but are benign (an error-mapping,
 # not an API/schema contract). Scrubbed from the text before the word-boundary scan
 # so they no longer trip a false-positive risk-keyword gate.
 BENIGN_RISK_COMPOUNDS = (
     "error contract",
     "contract test",
 )
-# anchor on the WORD START only (leading \b, no trailing \b). This
+# The scan anchors on the WORD START only: leading \b, no trailing \b. This
 # rejects the false positive "subcontractor" (the risk word is not at a word start)
 # while still catching legitimate derived/plural forms the prior substring scan
 # flagged — "contracts", "schemas", "migrations", "authentication", "authorization".
@@ -113,7 +113,11 @@ def task_metadata(block_lines: list[str], key: str, default: str = "") -> str:
     return default
 
 
-def parse_backlog(root: Path) -> list[Task]:
+def _read_lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8").splitlines()
+
+
+def parse_backlog(root: Path, *, read_lines=_read_lines) -> list[Task]:
     """Canonical backlog reader.
 
     When ``backlog/tasks/*.md`` exists it is the ONLY source of task blocks:
@@ -128,8 +132,8 @@ def parse_backlog(root: Path) -> list[Task]:
     backlog_path = root / "BACKLOG.md"
     if not backlog_path.exists():
         die(f"BACKLOG.md not found in {root}")
-    lines = backlog_path.read_text(encoding="utf-8").splitlines()
-    file_tasks = parse_task_files(root)
+    lines = read_lines(backlog_path)
+    file_tasks = parse_task_files(root, read_lines=read_lines)
     if file_tasks:
         inline = parse_backlog_blocks(lines)
         if inline:
@@ -138,7 +142,7 @@ def parse_backlog(root: Path) -> list[Task]:
                 f"inline task block(s) in {backlog_path} alongside a populated "
                 f"backlog/tasks/ store: {inline_ids}. BACKLOG.md is a generated "
                 "index; move each block into backlog/tasks/<TASK-ID>.md and "
-                "regenerate it (python scripts/backlog-store.py regenerate)"
+                "set KIT to the absolute kit checkout path. From the project root run python3 \"$KIT/scripts/backlog-store.py\" --repo . regenerate"
             )
         return file_tasks
     return parse_backlog_blocks(lines)
@@ -147,9 +151,8 @@ def parse_backlog(root: Path) -> list[Task]:
 def store_task_files(root: Path) -> list[Path]:
     """Per-task store files, sorted by filename; [] when the store is absent.
 
-    Only the literal ``backlog/tasks/`` directory counts - ``backlog/archive/``
-    (including an archived ``tasks/`` subdirectory) stays invisible to every
-    delivery reader.
+    Only ``backlog/tasks/`` supplies active cards. Dependency resolution reads
+    archived IDs and completions through separate helpers.
     """
     tasks_dir = root / "backlog" / "tasks"
     if not tasks_dir.is_dir():
@@ -160,8 +163,7 @@ def store_task_files(root: Path) -> list[Path]:
 def archive_task_files(root: Path) -> list[Path]:
     """Rotated-out per-task files under backlog/archive/tasks/, sorted.
 
-    AUDIT readers only (recurrence, dashboard, artifact check): delivery
-    readers never see these. Rotation moves a closed task file here verbatim,
+    Read by dependency checks, recurrence, the dashboard and artifact checks. Rotation moves a closed task file here verbatim,
     so history-facing tooling merges this directory alongside the legacy
     ``backlog/archive/BACKLOG-*.md`` archives.
     """
@@ -206,26 +208,30 @@ def known_id_sources(root: Path) -> tuple[list[Path], list[Path]]:
     return text_sources, [*store_task_files(root), *archived_tasks]
 
 
-def archived_done_ids(root: Path) -> set[str]:
+def archived_done_ids(root: Path, *, read_lines=_read_lines) -> set[str]:
     """Ids of tasks rotation archived as done (`- [x]`).
 
-    The done half of what known_task_ids knows: an archived id is out of the
-    active store, so the scheduler cannot see it at all and an open task that
-    depends on it waits forever. Rotation archives both terminal
+    The active queue excludes archived cards. This function supplies archived
+    completions to dependency checks. Rotation archives both terminal
     states, so the blocks are read for their checkbox instead of taking the id
     alone: a canceled (`- [c]`) task was dropped, not delivered, and must keep
     blocking its dependent. A block that does not parse
     contributes nothing, which keeps the dependent blocked rather than
     unblocking it on a file nobody can read.
     """
+    return _archived_ids_by_status(root, {"x"}, read_lines=read_lines)
+
+
+def _archived_ids_by_status(root: Path, statuses: set[str], *, read_lines=_read_lines) -> set[str]:
+    """Resolve only parsed terminal records. A stray open card is invisible."""
     legacy_archives, archived_tasks = archive_id_sources(root)
-    done: set[str] = set()
+    ids: set[str] = set()
     for path in (*legacy_archives, *archived_tasks):
-        lines = path.read_text(encoding="utf-8").splitlines()
-        done.update(
-            task.id for task in parse_backlog_blocks(lines) if task.status == "x"
+        lines = read_lines(path)
+        ids.update(
+            task.id for task in parse_backlog_blocks(lines) if task.status in statuses
         )
-    return done
+    return ids
 
 
 def known_task_ids(root: Path) -> set[str]:
@@ -243,7 +249,7 @@ def known_task_ids(root: Path) -> set[str]:
     return ids
 
 
-def parse_task_files(root: Path) -> list[Task]:
+def parse_task_files(root: Path, *, read_lines=_read_lines) -> list[Task]:
     """Parse the per-task store: one standard task block per file.
 
     Each ``backlog/tasks/<TASK-ID>.md`` holds one block in the exact
@@ -258,7 +264,7 @@ def parse_task_files(root: Path) -> list[Task]:
     file_tasks: list[Task] = []
     index_offset = 0
     for task_file in store_task_files(root):
-        file_lines = task_file.read_text(encoding="utf-8").splitlines()
+        file_lines = read_lines(task_file)
         for task in parse_backlog_blocks(file_lines):
             previous = sources.get(task.id)
             if previous is not None:
@@ -331,7 +337,7 @@ def parse_backlog_blocks(lines: list[str]) -> list[Task]:
 DOR_REQUIRED_KEYS = ("Priority", "Size", "Depends on", "Agent")
 VALID_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
 VALID_SIZES = frozenset({"S", "M", "L"})
-VALID_AGENTS = frozenset({"auto", "claude", "cursor", "codex", "devin", "human"})
+VALID_AGENTS = frozenset({"auto", "claude", "cursor", "codex", "devin", "zcode", "human"})
 # Task provenance. Optional — a missing `Source:` line means `planned`,
 # so existing backlogs stay valid. `incident` is reactive post-release work and must
 # name its `Incident:` (ref + severity); `monitoring` is proactive from a signal/trend;
@@ -667,7 +673,7 @@ class RebuildInvariantReminder:
 
 
 def rebuild_invariant_reminders_for_task(task: Task) -> list[RebuildInvariantReminder]:
-    """shared-contract changes whose rebuild invariant is not yet in the DoD.
+    """Shared-contract changes whose rebuild invariant is not yet in the DoD.
     """
     raw = f"{task.title}\n{task.block}"
     text = raw.lower()
@@ -736,8 +742,17 @@ def dor_gaps_for_root(
     *,
     open_only: bool = True,
     task_id: str | None = None,
+    read_lines=_read_lines,
 ) -> list[DorGap]:
-    tasks = parse_backlog(root)
+    tasks = parse_backlog(root, read_lines=read_lines)
+    active = {task.id for task in tasks}
+    needs_archive = any(
+        dep not in active
+        for task in tasks
+        if (not open_only or task.is_open) and (task_id is None or task.id == task_id)
+        for dep in task.depends_on
+    )
+    archived = _archived_ids_by_status(root, {"x", "c"}, read_lines=read_lines) if needs_archive else set()
     task_files = store_task_files(root)
     if task_files:
         # File-per-task store: malformed checkbox lines live in
@@ -746,19 +761,27 @@ def dor_gaps_for_root(
         for task_file in task_files:
             gaps.extend(
                 collect_unparsed_checkbox_gaps(
-                    task_file.read_text(encoding="utf-8").splitlines(),
+                    read_lines(task_file),
                     task_id=task_id,
                 )
             )
-        gaps.extend(collect_dor_gaps(tasks, open_only=open_only, task_id=task_id))
+        gaps.extend(
+            collect_dor_gaps(
+                tasks,
+                open_only=open_only,
+                task_id=task_id,
+                extra_known_ids=archived,
+            )
+        )
         return gaps
     backlog_path = root / "BACKLOG.md"
-    lines = backlog_path.read_text(encoding="utf-8").splitlines()
+    lines = read_lines(backlog_path)
     return collect_dor_gaps(
         tasks,
         open_only=open_only,
         task_id=task_id,
         backlog_lines=lines,
+        extra_known_ids=archived,
     )
 
 
@@ -788,8 +811,8 @@ def risk_gates(task: Task, policy: dict[str, Any]) -> list[str]:
         gates.append(f"high-priority:{task.priority}")
     lowered = f"{task.title}\n{task.block}".lower()
     if policy.get("review", {}).get("require_for_risk_keywords", True):
-        # scrub benign compounds first (so "error contract" cannot
-        # expose a bare "contract"), then match risk words on word boundaries.
+        # Scrub benign compounds first so "error contract" cannot
+        # expose a bare "contract", then match risk words on word boundaries.
         scrubbed = lowered
         for compound in BENIGN_RISK_COMPOUNDS:
             scrubbed = scrubbed.replace(compound, " ")

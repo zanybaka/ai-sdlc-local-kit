@@ -21,7 +21,9 @@ Set `Priority:` P0–P3 per playbook (see contract doc). For each P0/P1 task, ad
 
 ### 2. Verify pass
 
-Set `Verify:` per stack (`python-full`, `node-full`, `web-e2e`, `*-quick`, `none`) from policy (`.ai-task/docs/ai-task-verify.md`). Omit line only when `default_profile` is correct for every task in the repo.
+Set `Verify:` on each open task. Choose a [verification profile](../../docs/ai-task-verify.md) such as `python-full`, `node-full` or `web-e2e` from the project policy. List any extra checks the profile misses in the task DoD. Managed v2 delivery requires nonempty checks. The shipped `none` profile cannot produce the receipt for approval.
+
+In a split backlog, `backlog-store.py add` requires `--verify`. For existing open cards without `Verify:`, the [store and CI guard](../../docs/ai-task-backlog-contract.md#the-generated-index-root-backlogmd) check for a tracked file under `.ai-task/policies/`. A local, ignored `default_profile` alone cannot satisfy that check.
 
 For tasks touching **state initialisation, data loading, or module entry points**, DoD must include: "tested with empty/null/no-data input" — see `docs/stability-testing.md` for the principle and stack anti-patterns.
 
@@ -46,20 +48,21 @@ File order alone is not sufficient for `ai-task plan`.
 
 ### 5. Next slice (wave 1 hint)
 
-Name **1–3 task ids** suggested for the **first teamlead wave** (`plan --batch N`): eligible together (no deps within the slice), aligned with P0/P1 on the critical path. **Teamlead** re-plans each later wave from live `BACKLOG.md` after review/verdict and your backlog edits; do not treat this slice as a frozen plan for the whole run.
+Propose **1–3 task IDs** for the first wave. Choose tasks eligible together, with no dependencies on each other. Give priority to P0/P1 tasks on the critical path. The teamlead plans delivery from the current backlog and checks it again after each wave.
 
 ### 6. Task id format pass
 
-Before handoff, confirm every task-shaped checkbox line uses **`PREFIX-123`** (digit-only suffix, title on the same line). See `.ai-task/docs/ai-task-backlog-contract.md`.
+Before handoff, confirm every task-shaped checkbox line uses **`PREFIX-123`** (digit-only suffix, title on the same line). See the [backlog contract](../../docs/ai-task-backlog-contract.md). Validate inline blocks manually because store `check` skips them.
 
-When `.ai-task/` exists:
+In a working v2 project, set `N` to the number of proposed IDs. This example previews two tasks without saving a batch.
 
 ```bash
 ai-task dor --json
-ai-task plan --auto-batch --json   # ids from the next slice must appear here
+N=2
+ai-task plan --strict --batch "$N" --json
 ```
 
-Fix any `field: Task id` / `action: fix_task_id_format` gaps (rename ids and update `Depends on:` references). Do not rely on `dor` metadata checks alone: invalid ids are invisible to `plan` until this pass passes.
+Read `gaps` in `dor --json` even when it exits with a readiness failure. Resolve `field: Task id` / `action: fix_task_id_format` by renaming IDs and updating `Depends on:` references. Repeat the checks. A strict plan prints text on readiness failure even with `--json`. On success, compare the proposed IDs with `batch`. If they differ, check eligibility, priorities, dependencies, `batch_reasoning` and `wave_capacity` before handoff.
 
 ## Canonical task block
 
@@ -78,7 +81,7 @@ Verify: python-quick
 
 ## Validator-conformance metadata fix (fast path)
 
-**Mechanical, validator-named gaps no longer round-trip through product:** teamlead fixes them inline — Size bucket normalization (`XS`→`S` when scope is plainly small), `fix_task_id_format` renames, dead `Depends on:` id removal — with one mandatory `decision log --phase cross --choice mechanical_metadata_fix` row (task id + field + old→new), then reruns `dor`. Expect such rows in the journal; audit them at retro.
+**Mechanical, validator-named gaps no longer round-trip through product:** teamlead fixes them inline — Size bucket normalization (`XS`→`S` when scope is plainly small), `fix_task_id_format` renames, dead `Depends on:` id removal — with one mandatory `ai-task decision log --phase cross --choice mechanical_metadata_fix --reason "Describe the validator finding and correction"` row (task id + field + old→new), then reruns `dor`. Expect such rows in the journal; audit them at retro.
 
 Product handoff remains for **judgment calls** — fix the field and return quickly, no PRD or TECHSPEC round-trip:
 
@@ -89,17 +92,17 @@ Product handoff remains for **judgment calls** — fix the field and return quic
 | Priority change, scope mismatch, split/defer | Edit the block, split, or defer with rationale |
 | Dependency that should exist but does not | Add the dep or the missing task |
 
-Log `decision log --phase cross --choice product_response` when `.ai-task` exists. Teamlead reruns `dor` or `plan --strict`.
+In working v2 only, run `ai-task decision log --phase cross --choice product_response --reason "…"` with the actual rationale. The teamlead reruns `dor` or `plan --strict`. Without a runtime or in legacy mode, keep feedback in the backlog and skip journal writes.
 
-**Worked example:** `Size: XS` on four small bug tasks is validator-named and mechanical: teamlead sets `Size: S` inline (scope is a small skill/doc edit) and logs `mechanical_metadata_fix`; delivery continues without a product round-trip. Had the right bucket been unclear (scope possibly XL+), teamlead would log `delivery_feedback` and product would size or split.
+**Example.** If the validator flags `Size: XS` on a clearly small documentation edit, set `Size: S` and log `mechanical_metadata_fix`. If scope is unclear, record `delivery_feedback` for product to size or split the task.
 
 ## Sibling tasks: author a class-guard into the DoD
 
-When a bug/task is a **sibling / regression / "root cause" of** an already-fixed bug, its Task DOD must require a **class-guard** (a lint rule, a shared primitive, or a sync-test against the source-of-truth), not only the local fix — otherwise the class keeps recurring (in one delivery phase ~7–8 of 8 bugs were siblings while `rework_rate` stayed ~0, because each fix patched an instance). Add a DoD line like *"the change also prevents the **class** (guard X), not just this instance"* and prefer a `Verify:` that exercises the guard. Teamlead enforces this at verdict (see *Sibling tasks must close the class*); authoring it into the DoD up front is cheaper than catching it in review.
+When a bug/task is a **sibling / regression / "root cause" of** an already-fixed bug, its Task DOD must require a **class-guard** (a lint rule, a shared primitive, or a sync-test against the source-of-truth), not only the local fix — otherwise the class keeps recurring. Add a DoD line like *"the change also prevents the **class** (guard X), not just this instance"* and prefer a `Verify:` that exercises the guard. Teamlead enforces this at verdict (see *Sibling tasks must close the class*); authoring it into the DoD up front is cheaper than catching it in review.
 
 ## Shared-contract changes: imprint the rebuild invariant into the DoD
 
-When a task changes a **shared contract** whose rebuild invariant lives OUTSIDE the task (a new label, an n8n node, an endpoint, an env var, a wire format), author the matching cross-cutting rebuild invariant straight into the Task DOD. Verify only checks that one task's own DoD, so an invariant that stays implicit is silently dropped: a new `bug` label once never reached the onboarding label set, and the operator-checklist owner-steps snapshot went stale, because neither was in any DoD.
+When a task changes a **shared contract**, add the corresponding rebuild step to the Task DOD. Specify what a new installation needs to reproduce the change, such as a label, workflow node, endpoint, environment variable or wire format.
 
 The contract classes, their rebuild docs, and the exact DoD line to add are named in one place: `docs/ai-task-backlog-contract.md` (Shared-contract rebuild invariants). Example DoD line: *"new `bug` label -> add it to the onboarding label set in `<doc>`"*. `ai-task dor` also surfaces this as an advisory note (`rebuild_invariant_reminders` in `dor --json`) for open tasks whose block signals a contract change but never names the rebuild doc; treat the note as a DoR fix you own, not a user escalation. If the invariant genuinely does not apply, mark it not-applicable in the block so the note stays quiet. Authoring it up front is cheaper than the verify note catching it in review.
 

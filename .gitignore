@@ -2,10 +2,15 @@ __pycache__/
 *.py[cod]
 .DS_Store
 .ai-task/
+/.claude/settings.local.json
+/.claude/worktrees/
 # The canon AGENTS.md copy in a project root is local, never committed.
 /AGENTS.md
-# Third-party skill packs are pulled by scripts/sync-third-party-skills.sh.
-third_party/
+/AGENTS.conventions.md
+# Git needs to stage submodule pointers. Only installer output stays local.
+/third_party/gradio-skills/
+/skills/gradio
+/skills/hf-gradio
 # Operator-local settings; the .example templates stay tracked.
 /ai-task-profile.local.toml
 /scripts/git-hooks/identity-denylist.local

@@ -59,15 +59,13 @@ Then apply fixes per user scope:
 
 Use **sdlc-backlog-add** for new children; edit parent blocks for splits/deferrals (`- [~]` + reason); update the DoR table in this skill when the gap is systemic (repeat across tasks).
 
-### Example: two UI test tasks (Playwright vs Verify)
+### Example of a browser test requirement
 
-In one retro, `TEST-001` and `TEST-002` had **failed verify runs** while formal `rework_rate` stayed 0 (implicit retries). Task Context described browser/UI work (Playwright path), but backlog blocks had **`Verify: node-full`** (unit/npm only). Teamlead overrode at runtime to **`node-web`** — logged as `--phase verify --choice override_verify_profile`, not always as `delivery_feedback`.
+When a task needs Playwright, inspect the commands in its `Verify:` profile. A unit suite can pass without ever opening a browser. Check previous failures and profile overrides even if the rework rate is zero.
 
-Product should have caught this at **DoR**: web/UI Task Context plus wrong `Verify:` profile. After batch or retro handoff, your scan and gap list would propose:
-
-1. Set `Verify: web-e2e` on TEST-001 and TEST-002, or split into unit child + E2E child tasks.
-2. **Verify pass** on the next slice: any Task Context naming browser, Playwright, or a UI surface must have `Verify: web-e2e` or an explicit override note in Task Context.
-3. If a `delivery_feedback` row exists, cite it in the gap list; if missing but verify override + failed runs tell the story, still fix backlog and optionally add a ai-sdlc-local-kit task for teamlead logging discipline (see **ai-task-retro** credibility check).
+1. Choose a configured profile that exercises the browser path, such as `web-e2e`, or split the unit and browser checks into separate tasks.
+2. Record the expected interaction and explain any profile override in Task Context.
+3. Cite the `delivery_feedback` row when present. Otherwise cite the failed runs or verify overrides that justify the change.
 
 ### Pairing with ai-task-retro Q&A
 
@@ -79,7 +77,7 @@ Load **ai-task-retro** for the interview; load **this skill** when retro scope i
 | Analysis table: `delivery_feedback` missing but mismatch obvious | Gap list + backlog edits; mention product skill gap in retro summary |
 | Deliverable: improvement tasks in ai-sdlc-local-kit | Convert systemic gaps to tasks of the profile backlog via **sdlc-backlog-add** |
 | Forward-only default | Edit live `BACKLOG.md` only; do not rewrite target journal history |
-| `decision log --phase cross --choice retro_complete` | Re-run DoR on next slice; hand off to **ai-task-teamlead** when gates pass |
+| `ai-task decision log --phase cross --choice retro_complete --reason "…"` | Re-run DoR on next slice; hand off to **ai-task-teamlead** when gates pass |
 
 One question per retro turn stays with **ai-task-retro**; you apply this section **after** scope is clear or when teamlead escalates with `delivery_feedback` mid-batch.
 

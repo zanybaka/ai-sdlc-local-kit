@@ -5,6 +5,7 @@ Global context for Claude Code.
 ## Policy source
 
 - In each **repository you work in**, follow workspace-root **`AGENTS.md`** for workflow, constraints, verification, and ADR rules.
+- Read workspace-root **`AGENTS.conventions.md`** when it exists for shared working conventions.
 - If instructions conflict, follow precedence declared in that `AGENTS.md`.
 
 ## Skill routing (Claude Code)
@@ -14,9 +15,6 @@ Select concrete skills from `~/.claude/skills/*/SKILL.md` by user intent, prefer
 Use `.ai-task` orchestration only when the current repo has opted in or the user explicitly asks to initialize it.
 
 ## Process hygiene
-
-Orphaned busy-loop processes were repeatedly found on this machine (e.g. `python -`
-pinned at 100% CPU for days). Rules to not create them:
 
 - **Never run `python -`/`python3 -` via heredoc** (`python3 - <<EOF`). stdin scripts
   are anonymous (`sh-thd-*` temp file, deleted on start) — unidentifiable and unkillable

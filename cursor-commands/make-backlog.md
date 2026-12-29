@@ -13,4 +13,4 @@ Use skill: "sdlc-backlog-decompose".
 
 ## Output
 - Create or update the backlog store with phased, implementation-ready tasks in dependency-safe execution order: one `backlog/tasks/<TASK-ID>.md` per task plus a regenerated `BACKLOG.md` index in a file-per-task repo, or inline "BACKLOG.md" where not migrated (see the skill's store-layout note).
-- Use BACKLOG checkbox meanings from "AGENTS.md" (`- [ ]` open, `- [~]` skipped/deferred, `- [x]` done).
+- Use BACKLOG checkbox meanings from "AGENTS.md" (`- [ ]` open, `- [~]` skipped/deferred, `- [x]` done, `- [c]` canceled).

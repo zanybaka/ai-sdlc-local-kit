@@ -42,13 +42,18 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import importlib.util
 import json
 import os
 import queue
+import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -82,6 +87,15 @@ HOOKS: tuple[HookSpec, ...] = (
         script="lint-gate.py",
         timeout=30,
     ),
+    # the closing-check reminder, same script and input as under
+    # Claude Code (a shell call is tool_name Bash, the response is a string).
+    # It speaks only after a push to the default branch or a release.
+    HookSpec(
+        event="PostToolUse",
+        matcher="^Bash$",
+        script="closing-check-reminder.py",
+        timeout=10,
+    ),
     # Codex has no onFailure either: a lint gate that cannot start lets the
     # turn end with a hook failure shown, it does not block.
     HookSpec(event="Stop", script="lint-gate.py", timeout=660),
@@ -91,6 +105,110 @@ HOOKS: tuple[HookSpec, ...] = (
 EVENT_IDS = {"PreToolUse": "preToolUse", "PostToolUse": "postToolUse", "Stop": "stop"}
 TRUSTABLE = ("untrusted", "modified")
 RPC_TIMEOUT = 60  # seconds for the whole app-server conversation
+POLLING_HOOK = "no-expensive-ci-polling.py"
+HISTORICAL_POLLING_DIGESTS = frozenset({
+    "e67c072e4ef57eacf8b62d68a09c733228dc3c462c6aae534b4c4f4387bc3105",
+    "0fa40eab7fdaed4f11fb09a0bf579a677c1709d67170ff5899beb621deaf2598",
+    "50bb80b72bc358805ee7b27c2d292d1237be99f462a36f341dd6e359655bfbb1",
+    "54d46381f3f19a1e08ce27741cc46ad572a6bf118505c8c0e051128c795cc5f8",
+})
+POLLING_COPY_LIMIT = 65_536
+
+
+def _was_shipped_polling_hook(repo: Path, content: bytes) -> bool:
+    if hashlib.sha256(content).hexdigest() in HISTORICAL_POLLING_DIGESTS:
+        return True
+    path = f"hooks/{POLLING_HOOK}"
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
+    try:
+        history = subprocess.run(
+            ["git", "log", "-8", "--format=%H", "--", path], cwd=repo,
+            capture_output=True, check=True, timeout=2, env=env, text=True,
+        )
+        deadline = time.monotonic() + 2
+        for ref in history.stdout.splitlines():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref):
+                continue
+            blob = subprocess.run(
+                ["git", "show", f"{ref}:{path}"], cwd=repo,
+                capture_output=True, check=False, timeout=remaining, env=env,
+            )
+            if blob.returncode == 0 and blob.stdout == content:
+                return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
+def _registered_polling_copy(settings: dict, target: Path, python: str) -> bool:
+    commands = (
+        item.get("command")
+        for group in settings.get("hooks", {}).get("PreToolUse", [])
+        if group.get("matcher") in {"Bash", "^Bash$"}
+        for item in group.get("hooks", [])
+        if isinstance(item, dict) and item.get("type") == "command"
+    )
+    for command in commands:
+        if not isinstance(command, str):
+            continue
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            continue
+        if len(argv) != 2 or argv[0] not in {python, "python", "python3"}:
+            continue
+        argument = argv[1]
+        if argument.startswith(("$HOME/", "~/")):
+            argument = (Path.home() / argument.split("/", 1)[1]).as_posix()
+        if Path(argument) == target:
+            return True
+    return False
+
+
+def refresh_polling_copy(settings: dict, codex_home: Path, python: str, *, dry_run: bool) -> str | None:
+    target = codex_home.absolute() / "hooks" / POLLING_HOOK
+    if not _registered_polling_copy(settings, target, python) or target.is_symlink():
+        return None
+    repo = Path(__file__).resolve().parents[1]
+    try:
+        if codex_home.is_symlink() or target.parent.is_symlink():
+            return "polling hook copy retained; use the shared link to reinstall a redirected profile"
+        original = target.lstat()
+        if not stat.S_ISREG(original.st_mode) or original.st_size > POLLING_COPY_LIMIT:
+            return "polling hook copy retained; inspect the installed file type or size"
+        read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(target, read_flags), "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if opened != original or opened.st_mtime_ns != original.st_mtime_ns:
+                return "polling hook copy changed during inspection; rerun registration"
+            current = handle.read(POLLING_COPY_LIMIT + 1)
+        source = (repo / "hooks" / POLLING_HOOK).read_bytes()
+        if len(current) > POLLING_COPY_LIMIT:
+            return "polling hook copy changed during inspection; rerun registration"
+        if current == source:
+            return None
+        if not _was_shipped_polling_hook(repo, current):
+            return "polling hook copy retained; compare the customized file with the shared version"
+        if dry_run:
+            return "would refresh the recognized polling hook copy"
+        descriptor, name = tempfile.mkstemp(prefix=".polling-hook.", dir=target.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(source)
+            temporary.chmod(stat.S_IMODE(original.st_mode))
+            current_identity = target.lstat()
+            if current_identity != original or current_identity.st_mtime_ns != original.st_mtime_ns:
+                return "polling hook copy changed during registration; rerun registration"
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return "refreshed the recognized polling hook copy"
+    except OSError as exc:
+        return f"could not refresh the polling hook copy; inspect the installed file ({exc.strerror})"
 
 
 class TrustError(Exception):
@@ -103,6 +221,9 @@ class AppServer:
     def __init__(self, codex: str, codex_home: Path) -> None:
         env = dict(os.environ, CODEX_HOME=str(codex_home))
         try:
+            # Semgrep python36-compatibility-Popen2 is a false positive: encoding= is missing only in
+            # Python 3.6, and this script never runs there.
+            # nosemgrep: python.lang.compatibility.python36.python36-compatibility-Popen2
             self.proc = subprocess.Popen(
                 [codex, "app-server"],
                 stdin=subprocess.PIPE,
@@ -302,6 +423,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Codex hooks: backup {backup}")
         claude.write_atomic(hooks_path, claude.render(new))
         print(f"Codex hooks: wrote {hooks_path}")
+
+    if args.hooks_dir is None and (note := refresh_polling_copy(new, codex_home, args.python, dry_run=args.dry_run)):
+        print(f"Codex hooks: {note}")
 
     if args.dry_run:
         print("Codex hooks: dry run, trust is not asked for")

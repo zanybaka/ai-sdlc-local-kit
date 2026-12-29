@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Same layout as link-symbolic-folders.ps1: ~/.claude and ~/.cursor -> this repo,
 # one link per skill in ~/.agents/skills for Codex, and the hooks registered
-# for Claude Code and Codex.
+# for Claude Code, Codex and ZCode.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 HOME="${HOME:?}"
@@ -38,7 +38,7 @@ mkdir -p "$REPO/skills" "$REPO/context" "$REPO/cursor-rules/shared" "$REPO/curso
 mkdir -p "$HOME/.claude" "$HOME/.cursor"
 
 # Optional context/PRD.md and context/TECHSPEC.md are not auto-created; add them by hand if needed.
-for f in AGENTS.md CLAUDE.md; do
+for f in AGENTS.md AGENTS.conventions.md CLAUDE.md; do
   if [[ ! -f "$REPO/context/$f" ]]; then
     printf '# %s\n\n' "$f" > "$REPO/context/$f"
     echo "Created: $REPO/context/$f"
@@ -133,15 +133,15 @@ check_dangling_skill_links() {
 }
 check_dangling_skill_links
 
-# the repo-root AGENTS.md is a symlink to context/AGENTS.md, so this
+# the repo-root shared-rules files are symlinks to context/, so this
 # repository loads its own canon like any consumer (Claude, Codex and Cursor read
-# the workspace-root AGENTS.md). It stays in .gitignore. The target is relative,
+# the workspace-root AGENTS.md). They stay in .gitignore. The target is relative,
 # so the link survives a move of the clone. A symlink follows editor atomic writes
 # (temp + rename), which used to detach the old hardlink. A regular
 # file left from that hardlink is removed when it matches the canon and kept as a
 # backup when it diverged.
 link_root_agents() {
-  local root_agents="$REPO/AGENTS.md" target="context/AGENTS.md"
+  local name="$1" root_agents="$REPO/$1" target="context/$1"
   if [[ -L "$root_agents" ]] && [[ "$(readlink "$root_agents")" == "$target" ]]; then
     echo "Already linked: $root_agents"
     return 0
@@ -154,7 +154,7 @@ link_root_agents() {
       echo "Removed old copy of the canon: $root_agents"
     else
       local bak
-      bak="$REPO/AGENTS.md.bak.$(date +%Y%m%d_%H%M%S)"
+      bak="$REPO/$name.bak.$(date +%Y%m%d_%H%M%S)"
       mv "$root_agents" "$bak"
       echo "WARNING: $root_agents differed from $target; moved to $bak"
     fi
@@ -162,24 +162,30 @@ link_root_agents() {
   ln -s "$target" "$root_agents"
   echo "OK: $root_agents -> $target"
 }
-link_root_agents
+link_root_agents AGENTS.md
+link_root_agents AGENTS.conventions.md
 
 # register the hooks of ~/.claude/hooks in ~/.claude/settings.json.
 # The registrar merges into the user's own entries and changes nothing on a
 # second run; scripts/register-claude-hooks.py says which hook gets which
 # onFailure and why. A failure here warns and leaves the file as it was.
-# the same step registers two of these hooks for Codex in
-# ~/.codex/hooks.json and has Codex trust them; scripts/register-codex-hooks.py
+# the same step registers the closing-check reminder for Codex in
+# ~/.codex/hooks.json and requests trust for it; scripts/register-codex-hooks.py
 # says why trust is saved instead of bypassed.
+# ZCode gets the session-relink hook in ~/.zcode/cli/config.json
+# and its hook runner enabled; scripts/register-zcode-hooks.py says why the
+# runner is switched on.
 register_hooks() {
   if ! command -v python3 >/dev/null 2>&1; then
-    echo "WARNING: python3 not found; Claude Code and Codex hooks are not registered (see SETUP.md, Claude Code hooks)"
+    echo "WARNING: python3 not found; Claude Code, Codex and ZCode hooks are not registered (see SETUP.md, Claude Code hooks)"
     return 0
   fi
   python3 "$REPO/scripts/register-claude-hooks.py" \
     || echo "WARNING: Claude Code hooks are not registered; fix $HOME/.claude/settings.json and run this script again"
   python3 "$REPO/scripts/register-codex-hooks.py" \
     || echo "WARNING: Codex hooks are not registered or not trusted; see the message above and run this script again"
+  python3 "$REPO/scripts/register-zcode-hooks.py" \
+    || echo "WARNING: ZCode hooks are not registered; fix $HOME/.zcode/cli/config.json and run this script again"
 }
 register_hooks
 

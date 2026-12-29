@@ -10,17 +10,19 @@ Use this skill as the core single-task delivery flow. Additionally load when rel
 1. **`sdlc-contract-guard`** — contracts, schemas, or public APIs change.
 2. **`sdlc-verify-dod`** — checks and Definition of Done before handoff.
 3. **`sdlc-docs-update`** — changelog, ADRs, task reports.
+4. **`sdlc-closing-check`** — the last step, after the push or rollout.
 
-Scheduling: **`.ai-task/docs/ai-task-backlog-contract.md`** (**explicit-deps**: `Priority` + `Depends on`; file order is tie-break only).
+Before implementation, the executing agent uses the [stage recommendations](../ai-task-teamlead/reference.md#codex-model-and-effort-by-stage) for new Codex assignments, selects effort, prepares risky first attempts and responds to rework using the [shared delivery procedure](../ai-task-teamlead/reference.md#bounded-delivery-and-slowdown-response). Resolve that reference from the installed `ai-task-teamlead` skill. Apply it directly in chat as well as in a worker packet; small local work keeps its short path. This needs no extra owner prompt or `.ai-task` initialization.
+
+Scheduling: [backlog contract](../../docs/ai-task-backlog-contract.md) (**explicit-deps**: `Priority` + `Depends on`; file order is tie-break only).
 
 ## Step 0 — detect `.ai-task/`
 
-Before any `ai-task plan`, `dor`, or `run`, check from repo root whether **`.ai-task/`** exists (for example `[ -d .ai-task ]`).
+For an existing runtime, inspect `ai-task lifecycle status` from the primary checkout. Managed delivery below requires v2 in a Git project with worktrees enabled. Treat a legacy runtime as read-only until explicit migration. An ordinary IDE task can use the manual backlog workflow without initializing or migrating anything.
 
-| Result | Action |
-|--------|--------|
-| **Absent** | **Backlog-only mode.** Run **`ai-task backlog-order`** (works without init) for scheduling. Do **not** call `plan`/`dor`/`run`. If you already ran `plan` and saw init error, ignore it and use `backlog-order`. |
-| **Present** | Run **`ai-task plan`** (or `plan --strict` when DoR gates apply). |
+Before this step, use the shared canon's operational-maintenance route for an explicit supported reversible test/dev-switch operation or metadata correction. It runs directly in the current context, even in an opted-in repository. A task record does not require `plan`, a worker or a wave; wave scheduling below applies to actual delivery requests.
+
+Use the runtime mode, not the presence of a directory, to choose the workflow. Only a working v2 project uses managed planning. With no runtime or legacy state, use the manual path below and skip `plan`, `dor` and `run`.
 
 ## ADR decision gate (required)
 
@@ -41,24 +43,29 @@ Do **not** create an ADR for local, easily reversible details.
 | `- [ ]` | Open |
 | `- [x]` | Done — skip |
 | `- [~]` | Deferred — skip |
+| `- [c]` | Canceled — skip |
 
 ## Pick the next task
 
-### When `.ai-task/` exists (ai-task repo)
+### Working v2 project
 
-1. From repo root, run **`ai-task plan`** (use **`ai-task plan --strict`** if the project uses strict DoR).
-2. Implement the **first task id** from the plan output (eligible under Priority + `Depends on`), not the first `- [ ]` in file order.
-3. If plan prints no eligible tasks, read `Blocked by dependencies` / run **`ai-task dor`** and hand off to **ai-task-product** or **ai-task-teamlead** — do not pick another open line silently.
+From the target project's primary checkout run `ai-task plan --strict --batch 1 --json`. For a next-task request, use the eligible ID in `batch`. Respect scope on a named request. If the batch is empty, inspect `blocked_by_deps`, `owner_only_task_ids` and `wave_capacity`. Report the reason and resolve readiness or capacity before picking work.
 
-Wrapper example: `scripts/ai-task.sh --repo "$REPO_ROOT" plan`
+### No runtime or a read-only legacy project
 
-### When `.ai-task/` is absent
+Use `ai-task backlog-order --autonomous --json` from the project root. This is a candidate order. It excludes `Agent: human` tasks but can still list their dependents and other unresolved tasks. Read warnings and check the actual blocks. Only pick an open task in scope whose `Depends on:` IDs are all delivered (`[x]` in the active backlog, `backlog/archive/tasks/` or `backlog/archive/BACKLOG-*.md`). Missing, canceled, deferred, failed or open prerequisites block the dependent. Never automate owner-only work, even by explicit ID.
 
-1. Run **`ai-task backlog-order --json`** (or plain `backlog-order`) from repo root.
-2. Implement the **first task id** in that output (same deps → priority → file tie-break as with `plan`).
-3. If the list is empty, report no open tasks. If stderr warns about dependency cycles, hand off to **ai-task-product** to fix `Depends on`.
+If no eligible task remains, report blocked and owner-only work separately. Inspect the active backlog for owner tasks because the filtered list can be empty. Hand unresolved cycles or missing IDs to **ai-task-product**. Keep the legacy runtime read-only. If the diagnostic command is unavailable, inspect the backlog manually and apply the same checks.
 
-Wrapper example: `python3 scripts/ai-task.py backlog-order --json`
+## External results in manual delivery
+
+Use [external results](../../docs/ai-task.md#external-results) even without a runtime.
+Before making external packages or reserves run `ai-task results connect`
+from the primary project. Register each exact payload, producer, purpose
+and task before handoff. For an independent check use `ai-task results clone`.
+Leave unknown data alone. Keep unique reports separate. Finish each
+reviewed package by id and audit at task end. Preserve pending decisions.
+Only apply authorized retention during guaranteed downtime.
 
 ## Steps
 
@@ -67,17 +74,13 @@ Wrapper example: `python3 scripts/ai-task.py backlog-order --json`
 3. Implement with the **smallest change** that satisfies the task.
 4. Run verification per project and **`sdlc-verify-dod`**.
 5. **ADR gate** — create/update ADR or state «ADR not required» with one-line reason.
-6. Flip the checkbox to `- [x]` in the task's own store file **`backlog/tasks/[TASK-ID].md`** and regenerate the index (`python scripts/backlog-store.py regenerate`; vendored: `.ai-task/scripts/backlog-store.py`) — never edit the generated `BACKLOG.md` by hand. In a non-migrated repo (no `backlog/tasks/` files) flip it inline in `BACKLOG.md`. Right under the title add a **`Progress:`** line: the date, DONE, what was delivered and how it was verified. It is required. Write **`tasks/[TASK-ID].md`** only when there is something to keep beyond the Progress line, `CHANGELOG.md` and the commit: measurements, a live probe log, the reason for a decision.
+6. Flip the checkbox to `- [x]` in the task's own store file **`backlog/tasks/[TASK-ID].md`** and regenerate the index (`python3 "$KIT/scripts/backlog-store.py" --repo . regenerate` (from the project root with `KIT` set to the absolute kit path)) — never edit the generated `BACKLOG.md` by hand. Only edit an inline `BACKLOG.md` when there is no split store. Treat the split store as empty only when `backlog/index-skeleton.md` and `backlog/tasks/.gitkeep` exist and there are no `backlog/tasks/*.md` files. Right under the title add a **`Progress:`** line: the date, DONE, what was delivered and how it was verified. It is required. Write **`tasks/[TASK-ID].md`** only when there is something to keep beyond the Progress line, `CHANGELOG.md` and the commit: measurements, a live probe log, the reason for a decision.
 7. Update **`CHANGELOG.md`** and related docs.
-8. **Closing check**, before any report that the task is done or that nothing is needed from the owner. See the section below.
+8. **Closing check** (`sdlc-closing-check`), before any report that the task is done or that nothing is needed from the owner. See the section below.
 
 ## Closing check
 
-A task is not done while its tails are still in the session: a background command, an unpushed commit, a merged branch left in origin, a finding nobody filed. The owner should not have to call `/close-chat` to find them, so the agent runs the same checks itself as the last step of every delivered task.
-
-1. **The close-chat points.** The agent works through points "1. Фон", "2. Git" and "5. Задачи и находки" of **`skills/close-chat/SKILL.md`** for this task, and through the matching points of the "Закрытие сессии" section in the repository's `AGENTS.override.md` when it has one. That file is the only copy of the list. Read it there and do not restate it here. What the agent can fix (commit, push, branch and worktree cleanup, a task for a finding) it fixes, as close-chat says.
-2. **The run of the task.** The agent goes back over the commands of this task. Every unexpected exit code and every departure from the recipe it followed (a skipped step, a retried command, a workaround, a check that passed only on the second try) is either explained from the code or the data, with the file, line or output that shows it, or filed as a backlog task. A guess is not an explanation: "probably a flake" or "the network, most likely" without evidence means the case goes into a task.
-3. **The report.** The done report names what this check found and fixed, and the tasks it filed. When it found nothing, one line says so.
+Step 8 is the skill **`sdlc-closing-check`**, which holds the whole check and is the only copy of it. Load it and follow it before any report that the task is done or that nothing is needed from the owner. Do not restate its steps here.
 
 ## Output
 

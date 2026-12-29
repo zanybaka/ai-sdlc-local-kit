@@ -7,11 +7,13 @@ description: Decompose PRD and TECHSPEC into an ordered implementation backlog w
 
 Create an implementation-ready backlog from PRD and TECHSPEC.
 
-**Store layout (check first).** In a repo with the file-per-task store (`backlog/tasks/*.md` populated, `backlog/index-skeleton.md` present), each task is written to its own **`backlog/tasks/<TASK-ID>.md`** (first line the `## <phase heading>`, blank line, then the block); phase headings and preambles go into `backlog/index-skeleton.md`, and the run ends with `python scripts/backlog-store.py regenerate` (consuming repo: the vendored `.ai-task/scripts/backlog-store.py`). The generated `BACKLOG.md` index is never edited by hand. In a non-migrated repo, write the blocks inline into `BACKLOG.md` as before.
+**Store layout (check first).** The file-per-task store has `backlog/index-skeleton.md` with task files or, for an empty store, `backlog/tasks/.gitkeep`. Use [sdlc-backlog-add](../sdlc-backlog-add/SKILL.md) for every new task, including the first one. Each task lives in `backlog/tasks/<TASK-ID>.md`. Phase headings and preambles belong in the skeleton. Edit existing tasks in their own files. Set `KIT` to the absolute kit path and run `python3 "$KIT/scripts/backlog-store.py" --repo . regenerate` and then `check` from the project root. Only a handwritten backlog without a split store takes inline blocks in `BACKLOG.md`. If the layout is incomplete, stop and resolve the missing store files before writing. Never treat a generated index as an inline backlog.
 
-Scheduling for ai-task repos: **explicit-deps** (see `.ai-task/docs/ai-task-backlog-contract.md`; profile: `docs/`). After this skill finishes, **ai-task-product** runs the post-decompose pipeline (priority, verify, inferred `Depends on`) before delivery handoff.
+Scheduling for ai-task repos: **explicit-deps** (see [backlog contract](../../docs/ai-task-backlog-contract.md)). After this skill finishes, **ai-task-product** runs the post-decompose pipeline (priority, verify, inferred `Depends on`) before delivery handoff.
 
 ## Inputs to read first
+
+For a new Codex assignment, use the [decomposition setting](../ai-task-teamlead/reference.md#codex-model-and-effort-by-stage) for scope, dependencies and acceptance criteria.
 
 1. `docs/prd.md` (or `PRD.md`).
 2. `docs/techspec.md` (or `TECHSPEC.md`).
@@ -32,9 +34,9 @@ Agent: auto
 Verify:
 ```
 
-Task ids use an uppercase prefix and a **digit-only** suffix (`AREA-001`, `BUG-003`). Do not emit letter suffixes (`BUG-B1`). See `.ai-task/docs/ai-task-backlog-contract.md`.
+Task ids use an uppercase prefix and a **digit-only** suffix (`AREA-001`, `BUG-003`). Do not emit letter suffixes (`BUG-B1`). See [backlog contract](../../docs/ai-task-backlog-contract.md).
 
-When refreshing an existing backlog (not greenfield), do not restart a prefix's numbering from `001`. If `backlog/id-registry.toml` exists (repo uses **sdlc-backlog-rotate**), read its per-prefix `next_free` floor — or run the vendored helper `python .ai-task/scripts/backlog-id-registry.py scan --json` (in the ai-sdlc-local-kit profile itself the helper is at `python scripts/backlog-id-registry.py scan --json`) — and allocate new ids **above** `max_seen` so they never collide with archived (rotated-out) tasks.
+When refreshing an existing backlog (not greenfield), do not restart a prefix's numbering from `001`. If `backlog/id-registry.toml` exists (repo uses **sdlc-backlog-rotate**), read its per-prefix `next_free` floor (or run `python3 "$KIT/scripts/backlog-id-registry.py" --repo . scan --json` from the project root) — and allocate new ids **above** `max_seen` so they never collide with archived (rotated-out) tasks.
 
 Optional checkbox variants:
 

@@ -49,7 +49,7 @@ Use when you need authoritative details beyond the templates:
 
 - [GitHub brand toolkit](https://brand.github.com/) — official mark, spacing, and usage rules.
 - [Qt `QDesktopServices::openUrl`](https://doc.qt.io/qt-6/qdesktopservices.html#openUrl) — open repo URLs from Qt Widgets.
-- [Qt `Qt.openUrlExternally`](https://doc.qt.io/qt-6/qml-qtquick-qdesktopservices.html) — open repo URLs from QML.
+- [Qt `Qt.openUrlExternally`](https://doc.qt.io/qt-6/qml-qtqml-qt.html#openUrlExternally-method) — open repo URLs from QML.
 - [Apple Human Interface Guidelines: Buttons](https://developer.apple.com/design/human-interface-guidelines/buttons) — hit target and accessibility for SwiftUI/AppKit.
 
 ## Wiring checklist

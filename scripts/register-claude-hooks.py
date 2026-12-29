@@ -65,6 +65,27 @@ HOOKS: tuple[HookSpec, ...] = (
         timeout=10,
         on_failure="continue",
     ),
+    # Fail open on purpose: this hook runs after every Bash call of every
+    # session and only adds a reminder to run sdlc-closing-check after a push
+    # to the default branch or a release. A hook that cannot start
+    # must not break the shell, and the reminder is advice, not a gate.
+    HookSpec(
+        event="PostToolUse",
+        matcher="Bash",
+        script="closing-check-reminder.py",
+        timeout=10,
+        on_failure="continue",
+    ),
+    # Fail open: this hook refreshes the per-skill links in ~/.agents/skills
+    # after a pull brought new or renamed skills, so a session
+    # must never fail to start over it. The hook script itself also exits 0
+    # on every problem and writes to stderr only.
+    HookSpec(
+        event="SessionStart",
+        script="session-relink-skills.py",
+        timeout=30,
+        on_failure="continue",
+    ),
     # Fail closed: a lint gate that crashes or times out must not let the
     # turn end as if the lint passed. The hook itself still approves on its
     # own handled errors (no transcript, no git), so only a hook that cannot

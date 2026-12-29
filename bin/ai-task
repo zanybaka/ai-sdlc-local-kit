@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Resolve real path when invoked via ~/.local/bin/ai-task symlink.
 _source="${BASH_SOURCE[0]}"
+# A measured, private trial client runs under /bin/bash -p with fork denied.
+# This marker selects the interpreter only. The client still returns a hold.
+if [[ ${1-} == --profile-trial && $- == *p* ]]; then
+  [[ $_source == /*/runtime/bin/ai-task && $_source != */../* && $_source != */./* && $_source != *//* ]] || exit 2
+  _runtime="${_source%/bin/ai-task}"
+  for _file in managed-outputs.v1 bin/ai-task python/bin/python3 scripts/ai-task.py; do
+    [[ -f "$_runtime/$_file" && ! -L "$_runtime/$_file" ]] || exit 2
+  done
+  exec "$_runtime/python/bin/python3" -I -S -B "$_runtime/scripts/ai-task.py" "$@"
+fi
+
+# Resolve real path when invoked via ~/.local/bin/ai-task symlink.
 while [[ -L "$_source" ]]; do
   _dir="$(cd "$(dirname "$_source")" && pwd)"
   _source="$(readlink "$_source")"

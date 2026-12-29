@@ -49,7 +49,7 @@ function Test-ManagedThirdPartySkillLink {
 function Remove-LinkDirectory {
     param([string]$Path)
     $item = Get-Item -LiteralPath $Path -Force
-    if ($item.PSIsContainer) {
+    if ($item.PSIsContainer -and $env:OS -eq 'Windows_NT') {
         cmd.exe /c "rmdir `"$Path`"" | Out-Null
     } else {
         Remove-Item -LiteralPath $Path -Force
@@ -61,22 +61,24 @@ function New-SkillDirectoryLink {
         [string]$LinkPath,
         [string]$TargetPath
     )
-    try {
-        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -Force | Out-Null
-        return 'junction'
-    } catch {
-        New-Item -ItemType SymbolicLink -Path $LinkPath -Target $TargetPath -Force | Out-Null
-        return 'symlink'
+    if ($env:OS -eq 'Windows_NT') {
+        try {
+            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -Force | Out-Null
+            return 'junction'
+        } catch {
+            Write-Verbose "Junction unavailable for $LinkPath. Trying a symbolic link."
+        }
     }
+    New-Item -ItemType SymbolicLink -Path $LinkPath -Target $TargetPath -Force | Out-Null
+    return 'symlink'
 }
 
 function Add-ThirdPartySkill {
-    param([System.IO.DirectoryInfo]$Skill)
+    param([System.IO.DirectoryInfo]$Skill, [string]$name)
 
         $skillMd = Join-Path $skill.FullName 'SKILL.md'
         if (-not (Test-Path -LiteralPath $skillMd)) { return }
 
-        $name = $skill.Name
         $srcFull = (Resolve-Path -LiteralPath $skill.FullName).Path
         $dest = Join-Path $destRoot $name
 
@@ -116,17 +118,15 @@ function Add-ThirdPartySkill {
         $script:linked += 1
 }
 
-foreach ($pack in (Get-ChildItem -LiteralPath $thirdParty -Directory | Sort-Object Name)) {
-    foreach ($candidateRoot in @(
-        (Join-Path $pack.FullName 'skills'),
-        (Join-Path $pack.FullName '.agents\skills'),
-        $pack.FullName
-    )) {
-        if (-not (Test-Path -LiteralPath $candidateRoot)) { continue }
-        foreach ($skill in (Get-ChildItem -LiteralPath $candidateRoot -Directory | Sort-Object Name)) {
-            Add-ThirdPartySkill -Skill $skill
-        }
-    }
+$python = Get-Command python3, python -CommandType Application -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
+if (-not $python) { throw 'Python 3 is required to select the configured skills.' }
+$plan = & $python.Source (Join-Path $PSScriptRoot 'skill-scan.py') --link-plan
+if ($LASTEXITCODE -ne 0) { throw 'Cannot select the configured skills.' }
+foreach ($row in $plan) {
+    $name, $src = $row -split "`t", 2
+    $skill = Get-Item -LiteralPath (Join-Path $repoRoot $src) -Force
+    Add-ThirdPartySkill -Skill $skill -Name $name
 }
 
 if ($linked -eq 0 -and $skipped -eq 0) {

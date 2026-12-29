@@ -13,7 +13,7 @@ Universal skill for repos on the shared stack (`AGENTS.md`, `BACKLOG.md`, `CHANG
 
 - Task format template, checkbox/id rules, metadata lines (`Priority`, `Size`, `Depends on`, `Agent`, `Verify`)
 - Oversized / XL+ split policy
-- Quality gates (`backlog-store.py check`, which runs with or without `.ai-task/`)
+- Quality gates for the chosen layout. Run the store check on a file store and inspect inline entries directly.
 
 **Do not re-derive format from memory.** Section **Called from sdlc-backlog-retroactive** in that skill lists only the retroactive overrides:
 
@@ -22,9 +22,9 @@ Universal skill for repos on the shared stack (`AGENTS.md`, `BACKLOG.md`, `CHANG
 | Checkbox | `- [x]` |
 | `Agent:` | `human` |
 | Context / DOD | From diff (delivered behaviour), not a forward plan |
-| Placement | Before first open `- [ ]`, in the best phase section |
+| Placement | Choose the appropriate phase. In an inline backlog, insert before the first open task. In a file store, let the generator order the index. |
 
-Contract file: `.ai-task/docs/ai-task-backlog-contract.md` (referenced by sdlc-backlog-add).
+Contract file: [backlog contract](../../docs/ai-task-backlog-contract.md) (referenced by sdlc-backlog-add).
 
 Also follow workspace **`AGENTS.md`** (dependent docs in the same pass) and **sdlc-docs-update** for CHANGELOG / ADR / `tasks/[TASK-ID].md` when the repo uses them.
 
@@ -50,7 +50,7 @@ Read **`AGENTS.md`**, **`BACKLOG.md`**, **`CHANGELOG.md`**, and (per sdlc-backlo
 
 From BACKLOG/CHANGELOG learn: max id per prefix, style, existing ids in commit subjects, Unreleased changelog bullets to avoid duplicating.
 
-If the repo has been rotated (**sdlc-backlog-rotate**), the active `BACKLOG.md` no longer shows closed work. To pick a correct next id and to avoid documenting an already-archived task twice, consult `backlog/id-registry.toml` (per-prefix `next_free` floors) and, when reconciling history, `backlog/archive/BACKLOG-*.md` + `backlog/archive/INDEX.md`. Retro is one of the few skills allowed to read the archive — use the registry floor, never "max id in active BACKLOG.md", when allocating ids.
+Before creating a retrospective task, check for work already moved by **sdlc-backlog-rotate**. Check both archive formats when present, even after migration. Look in `backlog/archive/tasks/*.md` and `backlog/archive/BACKLOG-*.md`. The optional `backlog/archive/INDEX.md` lists legacy snapshots. Use the per-prefix `next_free` floor in `backlog/id-registry.toml` when allocating ids. The active `BACKLOG.md` alone can miss archived ids.
 
 ## Step 2 — group changes into logical tasks
 
@@ -88,9 +88,9 @@ Do not copy commit messages verbatim — synthesize from the diff.
 For **each** group:
 
 1. Apply **sdlc-backlog-add** (id, metadata, quality gates, store layout) with retroactive overrides from its **Called from sdlc-backlog-retroactive** section.
-2. File-per-task store (`backlog/tasks/*.md` populated): write each retro block with `python scripts/backlog-store.py add <ID> --status x --agent human …`, which writes the file, refreshes the registry and regenerates the index; never edit the generated `BACKLOG.md`. Non-migrated repo: insert inline **before the first open `- [ ]`**; preserve headings; do not reorder unrelated tasks.
+2. File-per-task store (`backlog/index-skeleton.md` with task files or, for an empty store, `backlog/tasks/.gitkeep`): set `KIT` to the absolute kit path and write each retro block from the project root with `python3 "$KIT/scripts/backlog-store.py" --repo . add <ID> --status x --agent human …`. Confirm the registry floors against a fresh scan even after a successful add. Never edit the generated `BACKLOG.md`. Non-migrated repo: insert inline **before the first open `- [ ]`**; preserve headings; do not reorder unrelated tasks.
 
-Run **`python scripts/backlog-store.py check`** after the batch and fix what it names. It is the gate, and it does not depend on `.ai-task/` existing. Where `.ai-task/` is present, `ai-task dor` adds the richer report on top.
+For a file store, run `python3 "$KIT/scripts/backlog-store.py" --repo . check` from the project root. Verify each completed block and its intended phase in the task file or inline backlog. Completed tasks stay out of `backlog-order`. The default `ai-task dor` checks readiness metadata for open tasks.
 
 ## Step 5 — update CHANGELOG.md
 

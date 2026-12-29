@@ -1,16 +1,17 @@
 # link-symbolic-folders.ps1 — junctions/symlink from profile into this repo (run once per machine; re-run after moving the repo).
 #   %USERPROFILE%\.claude\skills       -> <repo>\skills
-#   %USERPROFILE%\.claude\context      -> <repo>\context (AGENTS.md, CLAUDE.md; optional PRD.md, TECHSPEC.md)
+#   %USERPROFILE%\.claude\context      -> <repo>\context (AGENTS.md, AGENTS.conventions.md, CLAUDE.md; optional PRD.md, TECHSPEC.md)
 #   %USERPROFILE%\.claude\hooks        -> <repo>\hooks   (Claude Code stop/notification hooks)
 #   %USERPROFILE%\.cursor\skills      -> <repo>\skills
-#   %USERPROFILE%\.cursor\context     -> <repo>\context  (AGENTS.md, CLAUDE.md; optional PRD.md, TECHSPEC.md)
+#   %USERPROFILE%\.cursor\context     -> <repo>\context  (AGENTS.md, AGENTS.conventions.md, CLAUDE.md; optional PRD.md, TECHSPEC.md)
 #   %USERPROFILE%\.cursor\rules       -> <repo>\cursor-rules\shared
 #   %USERPROFILE%\.cursor\commands   -> <repo>\cursor-commands  (Cursor / slash commands, .md)
 #   %USERPROFILE%\.claude\CLAUDE.md   -> file symlink -> <repo>\context\CLAUDE.md  (Claude Code)
-#   <repo>\AGENTS.md                 -> file symlink -> <repo>\context\AGENTS.md  (the repo loads its own canon; gitignored)
+#   <repo>\AGENTS*.md                -> file symlinks -> <repo>\context\AGENTS*.md  (the repo loads its own shared rules; gitignored)
 # Also removes legacy junctions: .cursor\global-docs, .cursor\global-rules (old names).
 # Then registers the hooks of hooks\ in %USERPROFILE%\.claude\settings.json through scripts\register-claude-hooks.py
 # and for Codex in %USERPROFILE%\.codex\hooks.json, trusted, through scripts\register-codex-hooks.py,
+# and for ZCode in %USERPROFILE%\.zcode\cli\config.json through scripts\register-zcode-hooks.py,
 # and links each skill into %USERPROFILE%\.agents\skills for Codex through scripts\link-codex-skills.py.
 # Directories: mklink /J. CLAUDE.md: file symlink (may need Developer Mode or admin if cross-volume).
 $ErrorActionPreference = 'Stop'
@@ -38,8 +39,9 @@ foreach ($dir in @($repoSkills, $repoContext, $repoHooks, (Split-Path $repoCurso
 }
 
 $agents = Join-Path $repoContext 'AGENTS.md'
+$agentConventions = Join-Path $repoContext 'AGENTS.conventions.md'
 $claudeMdRepo = Join-Path $repoContext 'CLAUDE.md'
-foreach ($f in @($agents, $claudeMdRepo)) {
+foreach ($f in @($agents, $agentConventions, $claudeMdRepo)) {
     if (-not (Test-Path $f)) {
         Set-Content -LiteralPath $f -Encoding utf8 -Value "# $(Split-Path $f -Leaf)`n`n"
         Write-Host "Created: $f"
@@ -170,6 +172,19 @@ if (Test-Path -LiteralPath $rootAgents) {
 }
 Ensure-FileSymlink -LinkPath $rootAgents -TargetPath $agents
 
+$rootAgentConventions = Join-Path $repoRoot 'AGENTS.conventions.md'
+if (Test-Path -LiteralPath $rootAgentConventions) {
+    $rootConventionsItem = Get-Item -LiteralPath $rootAgentConventions -Force
+    if (-not $rootConventionsItem.LinkType) {
+        $sameConventions = (Get-FileHash -LiteralPath $rootAgentConventions).Hash -eq (Get-FileHash -LiteralPath $agentConventions).Hash
+        if ($sameConventions) {
+            Remove-Item -LiteralPath $rootAgentConventions -Force
+            Write-Host "Removed old copy of the shared conventions: $rootAgentConventions"
+        }
+    }
+}
+Ensure-FileSymlink -LinkPath $rootAgentConventions -TargetPath $agentConventions
+
 $localBin = Join-Path $env:USERPROFILE '.local\bin'
 New-Item -ItemType Directory -Force -Path $localBin | Out-Null
 $aiTaskCmd = Join-Path $localBin 'ai-task.cmd'
@@ -239,14 +254,20 @@ if ($pyCmd) {
     if ($LASTEXITCODE -ne 0) {
         Write-Host "WARNING: Claude Code hooks are not registered; fix $claudeDir\settings.json and run this script again"
     }
-    # the same step registers two of these hooks for Codex in
-    # ~/.codex/hooks.json and has Codex trust them.
+    # the same step registers the closing-check reminder for Codex in
+    # ~/.codex/hooks.json and requests trust for it.
     & $pyCmd (Join-Path $repoRoot 'scripts\register-codex-hooks.py') --python $pyCmd
     if ($LASTEXITCODE -ne 0) {
         Write-Host "WARNING: Codex hooks are not registered or not trusted; see the message above and run this script again"
     }
+    # ZCode gets the session-relink hook in ~/.zcode/cli/config.json
+    # and its hook runner enabled.
+    & $pyCmd (Join-Path $repoRoot 'scripts\register-zcode-hooks.py') --python $pyCmd
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARNING: ZCode hooks are not registered; fix $HOME\.zcode\cli\config.json and run this script again"
+    }
 } else {
-    Write-Host "WARNING: python not found; Claude Code and Codex hooks are not registered (see SETUP.md, Claude Code hooks)"
+    Write-Host "WARNING: python not found; Claude Code, Codex and ZCode hooks are not registered (see SETUP.md, Claude Code hooks)"
 }
 
 # Codex reads user skills from ~/.agents/skills, a folder other tools

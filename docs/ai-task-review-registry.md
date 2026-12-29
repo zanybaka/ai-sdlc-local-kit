@@ -7,7 +7,7 @@ Machine-readable source: `skills/ai-task-reviewer/registry.json`.
 Map **stack ids** to Agent Skills the teamlead/reviewer loads after `ai-task review`. The CLI resolves stacks from:
 
 - **Plan / DoR (predictive):** repo markers (`pyproject.toml`, `package.json`, …) plus Task Context keywords. A marker with a wildcard matches at any depth. ai-task walks the tree once per process and skips `node_modules`, `.git` and `.ai-task/worktrees`, so a marker inside those directories does not count.
-- **Review (authoritative):** changed file paths under the run cwd or worktree.
+- **Review (authoritative):** changes from the issued base to worker HEAD, staged and unstaged changes, untracked names and task context. Read the full committed diff separately in the original checkout.
 
 ## Base stacks (shipped)
 
@@ -47,7 +47,7 @@ Infra rows never pick the verify `default_profile` and never count as "mixed sta
 
 1. Edit `registry.json`: add a `stacks.<id>` entry with `skills`, `path_suffixes`, `repo_markers`, `context_keywords`.
 2. Document the row in this file.
-3. Run `ai-task plan --json` or `dor --json` on a fixture task and confirm `review_skills_status: ok`.
+3. In a disposable v2 project create an open task matching the new stack. Run `ai-task dor --task-id ID --json` with its ID. Check `review_stack` and `review_skills_status` on the matching `review_planning` entry. Expect `ok` with all skills installed. The JSON plan preview omits these fields.
 4. If the skill lives in a new third_party pack, add to `third-party-skills.json` and `SETUP.md` (same as other skills).
 
 ## Status values (`review_skills_status`)

@@ -2,11 +2,10 @@
 
 One tool owns the whole storage layout so the pieces cannot drift apart:
 
-- ``split``       one-time migration: move every inline BACKLOG.md task block
-                  into ``backlog/tasks/<TASK-ID>.md`` (phase recorded as a
-                  leading ``## <phase>`` heading, block bytes preserved),
-                  extract the non-task lines into ``backlog/index-skeleton.md``
-                  and regenerate the index.
+- ``split``       write recognized inline tasks to ``backlog/tasks/<ID>.md``
+                  with their phase headings. Normalize line endings, remove
+                  trailing blank lines and add a final newline. Write the
+                  remaining material to ``backlog/index-skeleton.md``.
 - ``regenerate``  rebuild BACKLOG.md as a read-only index: the skeleton's
                   header lines and phase headings/preambles, plus one-liner
                   entries per task (checkbox, linked id, title). The one-liner
@@ -14,45 +13,23 @@ One tool owns the whole storage layout so the pieces cannot drift apart:
                   the canonical block parser cannot mistake an index entry for
                   a task block (TASK_RE requires the bare id right after the
                   checkbox).
-- ``add``         write ONE new ``backlog/tasks/<TASK-ID>.md`` from arguments,
-                  then refresh the id registry, then regenerate the index - in
-                  that order, because the registry helper rewrites the
-                  skeleton's ``next ids:`` line and the index is a projection
-                  of that skeleton. Refuses an id that already
-                  has a file, a phase heading the skeleton does not declare
-                  (see ``--new-phase``), any metadata ``check`` rejects, and a
-                  tree where no registry helper is reachable - neither in the
-                  repo nor beside this tool - so a refused add
-                  leaves no file, no moved floor, no new index.
-- ``check``       fail (exit 1) on three things, not one:
-                  BACKLOG.md differing from a fresh regeneration (the hand-edit
-                  guard used by tests and scripts/check-delivery-artifacts.py),
-                  a task filed under a phase heading the skeleton never
-                  declared, and an open block missing the metadata the
-                  scheduler acts on. Drift alone was never enough - a mistyped
-                  heading and a metadata-free block both reproduce byte for
-                  byte through a regeneration, leaving the index
-                  self-consistent and wrong at the same time.
-- ``rotate``      backlog hygiene on the new layout: move every closed
-                  (``- [x]``) task file to ``backlog/archive/tasks/`` verbatim,
-                  regenerate the index and refresh the id registry. Open and
-                  deferred files stay put; nothing is renumbered.
-- ``guard``       write/refresh the TRACKED CI index guard
-                  ``scripts/backlog-index-guard.py``, so the
-                  hand-edit guard also runs in a consuming repo's CI, where
-                  this tool - vendored under gitignored ``.ai-task/`` - does
-                  not exist. ``--check`` exits 1 when that tracked copy is
-                  missing, stale against these modules, or hand-edited.
+- ``add``         check the new block and its active destination, write the
+                  task file, call the registry helper and regenerate the index.
+                  Check the ID against active and archived work yourself.
+- ``check``       in a split store check index drift, phase membership,
+                  open-task metadata and the presence of the Canceled: field
+                  on canceled tasks. Review the date and reason separately.
+- ``rotate``      move done and canceled files to the archive, attempt the
+                  registry update and regenerate the index after a move.
+- ``guard``       generate ``scripts/backlog-index-guard.py``. Commit this
+                  file so CI can run without the local helpers. ``--check``
+                  exits 1 if the guard is missing, stale or edited.
                   ``split`` writes it as part of the migration.
 
-The generated index carries a STATIC marker line naming the regeneration
-command. Deliberately no content hash in the marker: a hash line changes on
-every regeneration, which would make every pair of concurrent index updates a
-guaranteed merge conflict - the exact failure this store removes. Drift is
-detected by ``check`` byte-comparing the file against a fresh regeneration
-instead. Any conflict that still lands in the index resolves mechanically:
-merge the task files (distinct paths merge clean by construction), take either
-side of BACKLOG.md, then run ``regenerate`` - never hand-edit the index.
+A registry helper can fail without changing the command exit status.
+Compare the saved floors with a fresh scan. The index check compares
+text with a fresh rendering. For merge conflicts, reconcile task files
+and skeleton first, then regenerate the index.
 """
 
 from __future__ import annotations
@@ -81,7 +58,7 @@ from ai_task.backlog import (
     task_has_metadata_line,
 )
 
-try:  # optional by construction.
+try:  # Optional by construction.
     # The tracked CI guard (scripts/backlog-index-guard.py) is generated by
     # bundling THIS module, and the bundle carries no ai_task package - so
     # inside the guard this import fails and guard generation degrades to
@@ -96,11 +73,12 @@ SKELETON_REL = "backlog/index-skeleton.md"
 TASKS_REL = "backlog/tasks"
 ARCHIVE_TASKS_REL = "backlog/archive/tasks"
 
-GENERATOR_RELS = (
-    "scripts/backlog-store.py",
-    ".ai-task/scripts/backlog-store.py",
+# Same literal command in the kit, the vendored tool and a clean CI checkout.
+STORE_COMMAND = 'python3 "$KIT/scripts/backlog-store.py" --repo .'
+REGENERATE_HINT = (
+    "From the project root, set KIT to the kit checkout and run "
+    f"`{STORE_COMMAND} regenerate`"
 )
-VENDORED_GENERATOR_REL = GENERATOR_RELS[1]
 
 # A generated-index task entry. Deliberately NOT parseable by TASK_RE (the id
 # sits inside a markdown link), so the index can never be read as task blocks.
@@ -139,14 +117,6 @@ DOCS_REMINDER = (
     "update in this task the docs the change makes stale, or record why none "
     "(AGENTS.md, Workflow step 5)"
 )
-
-
-def generator_rel(repo: Path) -> str:
-    """Tool path named in the generated marker; depends on tracked files only."""
-    profile_rel = GENERATOR_RELS[0]
-    if (repo / profile_rel).is_file():
-        return profile_rel
-    return VENDORED_GENERATOR_REL
 
 
 def index_line(task: Task) -> str:
@@ -203,7 +173,7 @@ def build_index(repo: Path) -> str:
     if not skeleton_path.exists():
         die(f"{SKELETON_REL} not found in {repo} - run `split` first")
     tasks = parse_task_files(repo)
-    if not tasks:
+    if not tasks and (not (repo / TASKS_REL / ".gitkeep").is_file() or store_task_files(repo)):
         die(f"no task files under {TASKS_REL}/ in {repo} - nothing to index")
 
     by_phase: dict[str, list[Task]] = {}
@@ -217,10 +187,8 @@ def build_index(repo: Path) -> str:
         rows.sort(key=_task_sort_key)
 
     marker = (
-        f"{MARKER_PREFIX} Do not edit by hand: task blocks live in "
-        f"{TASKS_REL}/<TASK-ID>.md; edit those, then run "
-        f"`python {generator_rel(repo)} regenerate`. Drift fails "
-        f"`{Path(generator_rel(repo)).name} check` and the test suite. -->"
+        f"{MARKER_PREFIX} Edit {TASKS_REL}/<TASK-ID>.md instead of this index. "
+        f"{REGENERATE_HINT}. Check with `{STORE_COMMAND} check`. -->"
     )
 
     out: list[str] = []
@@ -404,12 +372,10 @@ def block_problems(repo: Path, *, tracked_policy_only: bool = False) -> list[str
 
 
 def cancel_problems(repo: Path) -> list[str]:
-    """A `- [c]` block must carry its reason.
+    """Report a missing Canceled: line on a canceled card.
 
-    Canceled is the only state whose entire content is the explanation: the
-    task will not be delivered, and the line saying why is what separates the
-    marker from deleting the file. So this is checked on the canceled block
-    itself, not on open blocks like the DoR keys.
+    This checks the field prefix only. The operator reviews the date
+    and reason. Other states skip this check.
     """
     problems: list[str] = []
     for task in parse_task_files(repo):
@@ -449,7 +415,7 @@ def index_drift_problems(repo: Path) -> list[str]:
     """Hand-edit / staleness guard. Returns problems; [] means fresh."""
     index_path = repo / "BACKLOG.md"
     if not index_path.exists():
-        return [f"BACKLOG.md missing in {repo}; run `regenerate`"]
+        return [f"BACKLOG.md missing. {REGENERATE_HINT}."]
     current = index_path.read_text(encoding="utf-8")
     expected = build_index(repo)
     if current == expected:
@@ -470,9 +436,8 @@ def index_drift_problems(repo: Path) -> list[str]:
             f" (line count {len(current_lines)} != {len(expected_lines)})"
         )
     problem = (
-        "BACKLOG.md drifted from regeneration - it is a generated index, "
-        "edit backlog/tasks/<TASK-ID>.md (or the skeleton) and run "
-        f"`python {generator_rel(repo)} regenerate`{detail}"
+        "BACKLOG.md drifted from regeneration. Edit backlog/tasks/<TASK-ID>.md "
+        f"or the skeleton. {REGENERATE_HINT}.{detail}"
     )
     return [problem]
 
@@ -601,7 +566,7 @@ def add(
     metadata: dict[str, str] | None = None,
     new_phase: bool = False,
 ) -> Path:
-    """Write one task file, then refresh the registry, then regenerate the index.
+    """Write one task file, call the registry helper and regenerate the index.
     """
     if not (repo / SKELETON_REL).exists():
         die(f"{SKELETON_REL} not found in {repo} - run `split` first")
@@ -629,11 +594,7 @@ def add(
         status=status,
         metadata=metadata,
     )
-    # Validate the block before touching the store, so a rejected add leaves no
-    # file, no moved registry floor and no regenerated index. Only the new block
-    # is checked, but its dependencies are resolved against every id the repo
-    # knows: against the block alone, every `Depends on` was
-    # unknown and the gate refused them all.
+    # Check the draft before writing. Resolve dependencies against known IDs.
     draft = parse_backlog_blocks(block.splitlines())
     if not draft:
         die(f"refusing to write {task_id}: the rendered block does not parse")
@@ -650,14 +611,11 @@ def add(
             print(f"{task_id}: {key} - missing `{key}:` value", file=sys.stderr)
         die(f"refusing to write {task_id}: the block would not pass `check`")
 
-    # A task written without moving the registry floor is the id collision the
-    # registry exists to prevent: the next `add` hands out the same id. So no
-    # reachable helper refuses the add before anything is written.
+    # Require a helper before writing. Its later exit status is ignored.
     if _registry_helper(repo) is None:
         die(
             f"refusing to write {task_id}: backlog-id-registry.py not found in "
-            f"{repo} nor beside this tool ({TOOL_SCRIPTS_DIR}); run `ai-task "
-            "init` to vendor it, or run the tool from a checkout that has it"
+            f"{repo} nor beside this tool ({TOOL_SCRIPTS_DIR}); run the tool from a checkout that has it"
         )
 
     if phase not in known:
@@ -676,6 +634,8 @@ TOOL_SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 
 
 def _registry_helper(repo: Path) -> Path | None:
+    # Prefer the project's scripts/ helper when present. This is a path
+    # lookup. Git tracking and authorship are outside this check.
     for rel in (
         "scripts/backlog-id-registry.py",
         ".ai-task/scripts/backlog-id-registry.py",
@@ -683,9 +643,7 @@ def _registry_helper(repo: Path) -> Path | None:
         candidate = repo / rel
         if candidate.is_file():
             return candidate
-    # A git worktree of a consuming repo has no `.ai-task/` (it is vendored and
-    # gitignored), so `--repo .` finds no helper of its own. The helper beside
-    # the running tool takes `--repo` like the tool does and serves that tree.
+    # A checkout can lack both helpers. Use the one beside the running tool.
     beside_tool = TOOL_SCRIPTS_DIR / "backlog-id-registry.py"
     if beside_tool.is_file():
         return beside_tool
@@ -696,8 +654,7 @@ def refresh_registry(repo: Path, reason: str) -> bool:
     helper = _registry_helper(repo)
     if helper is None:
         print(
-            "warning: backlog-id-registry.py not found (run `ai-task init` "
-            "to vendor it); id registry NOT refreshed",
+            "warning: backlog-id-registry.py not found (use the complete kit checkout); id registry NOT refreshed",
             file=sys.stderr,
         )
         return False
@@ -740,10 +697,12 @@ def index_volume(repo: Path, *, removing: int = 0) -> dict[str, int]:
 
 
 def rotate(repo: Path, *, dry_run: bool = False) -> dict[str, int]:
-    """Move closed task files to the archive dir, regenerate, refresh registry."""
+    """Archive closed tasks, attempt a registry update and regenerate the index."""
     tasks = parse_task_files(repo)
+    if not (repo / SKELETON_REL).is_file():
+        die(f"{SKELETON_REL} not found in {repo} - run `split` first")
     if not tasks:
-        die(f"no task files under {TASKS_REL}/ in {repo} - nothing to rotate")
+        build_index(repo)  # Only an explicitly empty store permits a no-op.
     # Both terminals rotate: `[x]` delivered and `[c]` dropped are
     # equally finished, and leaving canceled work in the active file would be the
     # eternal `- [~]` the marker was added to replace. They are counted apart so
@@ -760,7 +719,7 @@ def rotate(repo: Path, *, dry_run: bool = False) -> dict[str, int]:
         "open": open_count,
         "deferred": deferred_count,
     }
-    # the volume of the generated index, printed because it is the
+    # The volume of the generated index, printed because it is the
     # thing rotation actually reduces now. The task files are read by a parser
     # and cost nothing; BACKLOG.md is read into a context window on every
     # delivery run, and it carries one line per task forever.
@@ -786,6 +745,15 @@ def rotate(repo: Path, *, dry_run: bool = False) -> dict[str, int]:
         if dest.exists():
             die(f"refusing rotation: {dest} already exists (id reuse?)")
         moves.append((src, dest))
+    if len(closed) == len(tasks):
+        # Establish a valid empty store before moving its last card.
+        if set(store_task_files(repo)) != {src for src, _ in moves}:
+            die(f"refusing rotation: unexpected task files under {TASKS_REL}/")
+        keep = repo / TASKS_REL / ".gitkeep"
+        if keep.is_symlink() or (keep.exists() and not keep.is_file()):
+            die(f"refusing rotation: expected a regular file at {keep}")
+        if not keep.exists():
+            keep.touch(exist_ok=False)
     for src, dest in moves:
         shutil.move(str(src), str(dest))
         print(f"archived {src.relative_to(repo)} -> {dest.relative_to(repo)}")
@@ -805,10 +773,8 @@ def rotate(repo: Path, *, dry_run: bool = False) -> dict[str, int]:
 def refresh_tracked_guard(repo: Path) -> tuple[Path, str] | None:
     """Write/refresh the tracked CI index guard; None when unavailable.
 
-    The guard is the one tracked piece of store tooling: the
-    vendored tool lives under gitignored ``.ai-task/``, so without it a
-    consumer's CI has nothing to run. Unavailable only inside the generated
-    guard itself, which cannot regenerate itself.
+    Commit the guard so CI can run without a vendored store. The generated
+    guard omits the generator and cannot regenerate itself.
     """
     if write_guard is None:  # pragma: no cover - only inside the generated guard
         return None
@@ -873,14 +839,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p_add = sub.add_parser(
         "add",
-        help="Write one new task file, refresh the registry, regenerate the index",
+        help="Write a task, call the registry helper and regenerate the index",
         description=(
-            "Write backlog/tasks/<ID>.md from arguments instead of hand-authoring "
-            "it, then refresh the id registry and regenerate the index, in that "
-            "order. Allocate the id from the registry floor first "
-            "(backlog-id-registry.py). Refuses an id that already has a file, a "
-            "phase the skeleton does not declare (see --new-phase), and any "
-            "metadata `check` would reject."
+            "Choose an unused ID above the registry floor, including archived tasks. "
+            "The destination check covers only backlog/tasks/<ID>.md. "
+            "Use --new-phase for an undeclared phase. Check the registry against "
+            "a fresh scan after adding a task. A helper failure can leave it stale."
         ),
     )
     p_add.add_argument("task_id", help="Task id, e.g. AREA-152")
@@ -965,13 +929,12 @@ def main(argv: list[str] | None = None) -> int:
             metadata["Docs"] = args.docs.strip()
         elif args.status in (" ", "~"):
             metadata["Docs"] = DOCS_REMINDER
-        # Keep the pair honest at the entry point rather than letting `check`
-        # catch it after a file has been written.
+        # Validate the CLI option pair. The store check sees only the field prefix.
         if args.status == CANCELED_STATUS and not args.canceled.strip():
             print(
                 "error: --status c needs --canceled '<date> - <reason>'; a "
                 "canceled block without its reason is a quieter delete. Use "
-                "--status ~ if the work is only paused.",
+                "--status '~' if the work is only paused.",
                 file=sys.stderr,
             )
             return 2
@@ -996,8 +959,8 @@ def main(argv: list[str] | None = None) -> int:
             new_phase=args.new_phase,
         )
         print(
-            f"wrote {path.relative_to(repo)}, refreshed the id registry and "
-            "regenerated BACKLOG.md"
+            f"wrote {path.relative_to(repo)} and regenerated BACKLOG.md. "
+            "Check the registry against a fresh backlog-id-registry.py scan."
         )
         return 0
     if args.command == "split":

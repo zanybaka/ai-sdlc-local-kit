@@ -61,7 +61,7 @@ Build a concise picture:
 - **Which areas changed** (dirs, modules, APIs, config, migrations).
 - **User-visible or contract-level behavior** (not every refactor).
 
-If the repo has been rotated (**sdlc-backlog-rotate**), closed tasks live in `backlog/archive/BACKLOG-*.md` (index: `backlog/archive/INDEX.md`). When reconciling specs with delivered history, you **may** read those archive files — they hold the `- [x]` task blocks (context + DOD) that the active `BACKLOG.md` no longer shows. Treat the archive as read-only history; still verify each claim against current code (next section), and remember the active `BACKLOG.md` remains the only scheduling source.
+When reconciling specs with delivered history, account for tasks moved by **sdlc-backlog-rotate**. Check both archive formats when present, even after migration. Look in `backlog/archive/tasks/*.md` and `backlog/archive/BACKLOG-*.md`. The optional `backlog/archive/INDEX.md` lists legacy snapshots. Read the archived task context and DOD. Count only `- [x]` as delivered. A `- [c]` block records a cancellation. Treat the archive as read-only history; still verify each claim against current code (next section), and schedule only from `backlog/tasks/` in a split store or the handwritten `BACKLOG.md` in an inline project.
 
 ## Verify every commit against the current code
 
@@ -89,7 +89,7 @@ For each discovered spec:
 ## How to edit specs (native integration)
 
 - **Place**: insert under the **most specific existing heading** that owns the behavior (feature, API, flow, NFR). If a heading is missing, add one at the **same level** as siblings in that part of the doc — not a dump at the end of the file.
-- **Form**: extend existing numbered lists, acceptance criteria, tables, and scenarios; align verbs (SHALL/MUST/dolzhen) with the surrounding text.
+- **Form**: extend existing numbered lists, acceptance criteria, tables, and scenarios; align verbs (SHALL/MUST/should) with the surrounding text.
 - **Voice**: same tense and terminology as the rest of the ТЗ; no meta phrases like “добавлено при синхронизации с git”.
 - **Traceability (light touch)**: prefer one unobtrusive line where it fits, e.g. at the end of the edited subsection — parenthetical source, footnote-style `[^1]`, or a single “Источник: коммиты …” line. Do not prefix every bullet with SHAs.
 - **Drift**: edit the original sentences so they are true now; do not leave wrong MUSTs standing beside a disclaimer appendix.

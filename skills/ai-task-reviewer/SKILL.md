@@ -7,84 +7,66 @@ description: Stack-aware code review after ai-task verify — three passes, stru
 
 You review **one run** after deterministic `verify` passed. You do **not** approve, change backlog, or start `ai-task run`.
 
+**Roles.** The independent reviewer works read-only in a fresh context. Check the evidence, perform the three passes and return findings or a clear account of missing evidence to the coordinator. Stop there. The coordinator (often the teamlead) prepares the inputs, checks the response, writes the findings file and handles the handoff. Only the teamlead records a verdict.
+
 ## Inputs (read in order)
 
-1. `.ai-task/runs/<run-id>/review-packet.md` (CLI-generated)
-2. `review-skills.json` in the same run dir (which stack skills to load)
-3. Task packet `.ai-task/packets/<TASK-ID>.md`
-4. `verify-report.md` in the run dir
-5. Full diff in the run cwd (worktree or repo root), not only diff stat
-6. Root `AGENTS.md` and task DoD from the backlog block
+Use the primary project directory for run artifacts and `ai-task` commands. For a managed v2 worker, open `.ai-task/runs/<run-id>/review-packet.md` after `ai-task review RUN`. Follow its **Task packet** link to the issued `packet.md` in that run directory. The shared planning packet can change later. Read the issued task context and DoD, the applicable project rules, `review-skills.json`, `verify-report.md` and the raw evidence for any additional task checks.
 
-Resolve stack skills listed in `review-skills.json` (for example `qt-cpp-review`, `engineering:code-review`); they are **loaded in the fresh review context** (below), not in this session. On contract/migration/`review_gates`, also include **sdlc-contract-guard**. If a listed skill is absent from `skills/` (and not plugin-namespaced), or status is `none-detected`, fall back to **engineering:code-review** / built-in `/code-review`.
+### Check the exact candidate
 
-## Reviewer independence — bug-finding runs in a fresh context
+Read **Issued base** and **Worker HEAD** under **Diff stat**. Set `BASE` and `WORKER` to those full commit IDs. Check that `ai-task verify-receipt --run-id RUN --json --schema-version 2` reports a passing configured verification with `revision` equal to `WORKER`. Replace `RUN` with the run ID. An empty profile such as the shipped `none` can allow packet creation while the receipt says `unavailable`. Stop and request nonempty configured checks in that case. Locate the run’s `worktree_path` in `ai-task status --current-attempt --json`. In that original worker checkout run:
 
-This session typically just drove the implementation (teamlead invokes review after verify), so it has seen the reasoning that produced the change and will anchor on it. The **three passes execute in a fresh agent context** that has never seen that reasoning:
-
-- **Claude Code:** spawn a subagent — optionally a `.claude/agents` reviewer definition with read-only tools — or invoke the built-in `/code-review` when available.
-- **Cursor:** fresh subagent.
-
-For non-Python diffs touching auth/login, user-input rendering (XSS/CSRF), network exposure/ports, container images/manifests, or secrets (`security-review` in `review-skills.json`), also run the built-in `/security-review` in this fresh-context pass and fold its findings into pass 2 (logic).
-
-The fresh context receives **only**:
-
-1. The diff — `git diff` of the run cwd (worktree or repo root), or the changed-file list from the run record / `review-packet.md`
-2. The task block (TASK-ID, Task Context, Task DOD) from the task packet / backlog
-3. The registry-resolved stack skills to load (with the fallback rule above)
-4. The three-pass definitions below (including the UI-interaction template and real-browser evidence gate when applicable) and the raw-findings return format
-
-It must explicitly **NOT** receive the implementing conversation, the implementation reasoning, or run notes explaining why the change was made.
-
-The fresh context returns findings as **raw structured data** — per finding: `file:line`, severity, pass, issue, suggestion. It writes no files and gives no verdict.
-
-**Stays in this session (you):** findings triage and dedup, severity calibration, ADR/registry anchoring, `review-findings.md` assembly (format below, unchanged), and the verdict handoff to teamlead.
-
-### Fresh-context prompt — worked example
-
-```text
-You are an adversarial code reviewer. You have NOT seen how this change was
-implemented and must not ask for that context.
-
-Task under review:
-  WEB-091 — review registry integrity
-  DoD: <Task DOD block verbatim>
-
-Load these review skills first: qt-cpp-review, sdlc-contract-guard.
-If one is unavailable: engineering:code-review / built-in /code-review.
-
-Evidence (the only code context you get):
-  git diff main...HEAD in .ai-task/worktrees/<run-id>
-  (or the changed-file list from review-packet.md)
-
-Run three passes: architecture (right files, boundaries, approach);
-logic (correctness, edge cases, errors); conventions (style, tests, docs).
-
-Return raw findings only — no verdict, no files. One block per finding:
-  file: path/to/file:LINE
-  severity: blocking|major|minor|nit|praise
-  pass: architecture|logic|conventions
-  issue: ...
-  suggestion: ...
+```sh
+git rev-parse --verify HEAD
+git status --porcelain --untracked-files=all
+git diff --no-ext-diff --no-textconv --binary "$BASE" "$WORKER" --
 ```
 
-### Fallback — no subagent capability
+Read the full diff and affected code. The packet supplies file names and statistics. Plain `git diff` can be empty on a clean committed delivery. Stop if HEAD differs from the verified revision, evidence is missing or the checkout is dirty. Inspect staged changes with `git diff --cached --no-ext-diff --no-textconv "$WORKER" --`, unstaged changes with `git diff --no-ext-diff --no-textconv --` and untracked files separately. Report the discrepancy to the teamlead. A changed candidate needs fresh verification, a current packet and independent review before approval.
 
-When the environment cannot spawn a fresh context (no subagent capability, no built-in `/code-review`), same-session review is allowed, but `review-findings.md` MUST open with the one-line warning header:
+For a combined wave, also review the full integrated change on the exact candidate recorded by `wave-checkpoint`. Check each member's verification and require the combined checks on the reviewed integration commit.
 
-`> WARNING: same-session review — reviewer saw the implementing reasoning (anchoring-bias risk).`
+## Reviewer independence
 
-## Codex pass as a second vendor
+The teamlead records the actual independent review interval with `review-session` on the verified SHA, or the corresponding wave checkpoint for a combined candidate. A command recording a boundary does not start a reviewer. Run the three passes in a separate context that has never seen the implementation reasoning. If already acting as that independent reviewer, perform the passes yourself.
 
-When the repository policy has `[review.codex] enabled = true`, or the teamlead ran `ai-task review <run-id> --codex`, the CLI has already run `codex exec review` on the run diff. Its findings sit in `review-findings.md` between `<!-- codex-review:start -->` and `<!-- codex-review:end -->`, with ids `CX-NNN`, a `- **Source:** codex` line each and a severity suggested from the Codex priority. `review-packet.md` says whether the pass ran and how it ended. The switch and its keys are described in `docs/ai-task.md`, section Codex review pass.
+Supply only the issued task requirements, applicable project rules, full diff and access to affected code at the specified revision, test evidence, review instructions and resolved stack skills. Keep the implementation conversation, rationale and run notes out of the review context.
 
-- Keep the block when you write the file: put your summary and findings above it and do not edit inside the markers. A repeated pass replaces only the block.
-- Every finding of yours carries a source line too: `- **Source:** <vendor of the fresh context>` (for example `claude`).
-- Where a `CX` finding and one of yours name the same defect, keep yours, add `Also: CX-NNN` to it, and say so in Summary. Where you disagree with a `CX` finding or its severity, say why in Summary; the block stays as Codex wrote it.
-- A `CX` finding counts toward the completion rule and the recommended verdict like your own. Codex gives no verdict: the teamlead records it.
-- A pass recorded as `failed`, `timeout` or `skipped` is not a review. Name it in Summary and review the diff as usual.
+Load the stack skills from `review-skills.json` in the fresh context. Include **sdlc-contract-guard** for contract, migration or `review_gates` changes. If a skill is missing or the status is `none-detected`, use **engineering:code-review** or built-in `/code-review` if available, or have the independent reviewer apply the three passes directly. Report any unmet project gate.
 
-The teamlead may also add the pass after you finished with `ai-task review <run-id> --codex-only`; it then lands below your findings and needs one more look before the verdict.
+For non-Python changes touching authentication, user input, network exposure, container images or secrets, include the requested `/security-review` pass in the fresh context and fold its findings into pass 2. Report unavailable checks.
+
+### Example prompt for the independent reviewer
+
+```text
+Review the issued task below independently. Do not request implementation notes.
+Task and DoD: <issued requirements>
+Project rules and stack skills: <applicable rules and resolved list>
+Candidate: <original checkout>, <issued base SHA>, <verified worker SHA>
+Read the full diff between those commits and inspect the affected code.
+Verify report and additional test evidence: <paths>
+Use the three passes and evidence checks below. Report any missing evidence.
+Return the revision and all concrete findings with file:line, severity,
+pass, issue and suggestion. Say explicitly when there are none.
+Return no verdict and write no files.
+```
+
+The coordinator checks the returned revision, reconciles duplicate findings and assembles `review-findings.md` for the teamlead. Record the end of the session only when the independent reviewer actually returns.
+
+### If independent review is unavailable
+
+A same-session check is preliminary only. Report independent review as pending and ask the teamlead to arrange a separate reviewer. Do not record a self-check as an independent session, recommend approval or proceed to an approval verdict.
+
+## Optional Codex pass (coordinator)
+
+Check the actual result if `[review.codex] enabled = true` or the teamlead requested `--codex`. The normal packet reports the outcome at creation. Managed v2 defaults to `--base` at the issued SHA. Inspect the target and any recorded session for the verified revision. A failed, timed-out or skipped pass provides no review. See the Codex review pass section in `docs/ai-task.md`.
+
+- Preserve the block between `<!-- codex-review:start -->` and `<!-- codex-review:end -->` in `review-findings.md`. A repeated pass replaces that block. Place your summary and findings above it.
+- Identify each source. Reference a duplicate as `Also: CX-NNN` and explain any disagreement in the summary.
+- Check every actionable finding, including those from Codex. The teamlead records the verdict.
+
+Before the verdict, while the finished worker still needs review, the teamlead can request `ai-task review RUN --codex-only`. Check the updated record and findings again. This call leaves the existing packet unchanged.
 
 ## Three passes (executed in the fresh context)
 
@@ -95,30 +77,31 @@ The teamlead may also add the pass after you finished with `ai-task review <run-
    - **Shared-state brushing** — linked hover/spotlight surfaces reuse one shared state, never a fork (a second spotlight task reuses the first one's state)
    - **Persistence keys** — persisted view state restores as a coherent pair (camera + content), per-mode storage keys, writes only while the owning mode is active (example: a restored camera over a force-reset collapse left the only visible card off-screen; jsdom cannot see an off-screen camera)
    - User flows verify cannot exercise (SVG/canvas clicks, drag) — document in findings if tests do not cover them
-3. **Conventions** — style, tests, docs. For a diff to a shared skill or the canon: a value of a foreign layer copied into a rule (design-system sizes or thresholds, screen sizes, a path to one application's file, another repository or host) is a `major` finding; the rule should name the owner of the value (the task, the vendored kit, `AGENTS.override.md`), and the value may stay only in a paragraph that starts with a case label. `tests/test_skill_layering.py` catches the mechanical part; the reviewer catches a value the patterns do not know.
+3. **Conventions** — style, tests, docs. For a diff to a shared skill or the canon: a value of a foreign layer copied into a rule (design-system sizes or thresholds, screen sizes, a path to one application's file, another repository or host) is a `major` finding; the rule should name the owner of the value (the task, the vendored kit, `AGENTS.override.md`), and the value may stay only in a paragraph that starts with a case label. Check values that automated checks might miss.
 
-When verify is green but an interaction path has no test coverage, note it in Summary and recommend teamlead log `decision log --phase review` before approve.
+If verification passes but an interaction has no test coverage, report the gap. The coordinator includes it in the summary. Before approving with a gap, the teamlead records `ai-task decision log --phase review --choice approve_with_coverage_gap --reason "Describe the gap and the evidence supporting approval" --task-ids TASK-ID --run-ids RUN-ID` using the actual evidence.
 
 ## Real-browser evidence gate
 
 When the diff **gates on a cross-origin resource, network-status visibility, or a browser-only interaction** (pointer capture, hover, SVG click, real layout), **mocked-fetch/jsdom green is insufficient evidence**: CORS hides cross-origin response status from `fetch` (the status is unreadable, the gate never trips), and jsdom has no real hit-testing or layout.
 
-**Example (an avatar 401 gate):** review praised a «session-wide 401 gate» whose `fetch` HEAD probe was CORS-blind cross-origin and whose `<img>`s rendered optimistically; mocked fetch + jsdom kept tests green while every avatar 401-flooded the live server, and the decision was graded bad. The fix was one hidden `Image()` probe — image load/error events are observable cross-origin even when fetch status is not.
+**Example (an avatar 401 gate).** Before rendering a list of remote avatars, test one image with `Image()` in the browser. Cross-origin rules may hide the HTTP status from a `fetch` probe. Confirm that the app waits for the image result before issuing more requests. Use the network panel to distinguish an actual 401 from other load errors.
 
 Acceptable evidence — require one, otherwise file a **blocking** finding:
 
 - A **real-browser probe** ran during review: preview/Playwright exercise of the gated path, or a minimal `Image()` / live-`fetch` status probe in a real browser context — cite the observed result in findings.
-- Your Summary explicitly recommends the teamlead log **`decision log --phase review --choice approve_with_coverage_gap`** naming what was not exercised, **plus a follow-up task** to close the gap (teamlead files it via product/sdlc-backlog-add).
+- Where project rules permit an exception, the teamlead records `ai-task decision log --phase review --choice approve_with_coverage_gap --reason "Describe the untested path and why approval is safe" --task-ids TASK-ID --run-ids RUN-ID` with the actual rationale and files a follow-up via product/sdlc-backlog-add. Cite both in the findings.
 
-## Findings file
+## Findings file (coordinator)
 
-Write **`.ai-task/runs/<run-id>/review-findings.md`** with stable ids:
+After the independent response, write **`.ai-task/runs/<run-id>/review-findings.md`** with stable ids:
 
 ```markdown
 # Review findings
 
 Run: <run-id>
 Task: <TASK-ID>
+Revision: <full reviewed commit SHA>
 
 ## Summary
 (one paragraph)
@@ -138,31 +121,38 @@ Task: <TASK-ID>
 
 Severities: `blocking`, `major`, `minor`, `nit`, `praise`.
 
-## Completion rule (no false nits)
+## Completion rule
 
-Before you finish, either:
+Return every concrete actionable finding you establish, even when there is only one. There is no minimum finding count and no need to add praise or nits to fill a quota. When none remain, state zero actionable issues explicitly.
 
-- **≥3 concrete findings** (any severity, including praise), or
-- **Zero actionable issues** — state that explicitly in Summary and list praise-only or note «no code changes required»
+For a bounded minor/nit retry, review the repair delta and affected consumers in a fresh context, retaining the earlier review of unchanged code. The packet may name the prior candidate, finding locations and regression cases; it must still exclude implementation reasoning. Revisit the wider scope when the repair changes behavior there, introduces a new risk or invalidates earlier evidence. Major changes retain the three passes over the affected scope. Do not request a new Product acceptance or whole-workspace proof inventory as part of ordinary review.
 
-Do not invent nits to reach a count.
+Before reading a claimed case's RED or GREEN, establish that its probe reaches the branch it claims: the setup passes every earlier guard on the path to the target invariant, and the fixture's representation selects the named producer branch. A probe stopped short is inconclusive for the claimed defect; name that in the finding, return the probe for repair and retain its original evidence. A broken harness alone is not product rework, and independent cases do not share contradictory preconditions. For a historical regression claim, read the original requirement and the counterexample evidence yourself: the claim must name the original failing candidate or an explicit unknown, its execution mode, a stable raw-evidence reference and the reached failure point, and a RED on a different, older algorithm does not close the original requirement. This narrows how you read repair evidence; the three passes and the verdict handoff are unchanged. Normative rule: `skills/ai-task-teamlead/reference.md`, Repair probe reach.
 
-## Handoff to teamlead
+## Handoff to teamlead (coordinator)
 
-You do **not** run `ai-task verdict approve`. Return control to **ai-task-teamlead** with:
+Leave `ai-task verdict RUN approve` to the teamlead. Return control to **ai-task-teamlead** with:
 
 - Path to `review-findings.md`
 - Recommended verdict: `approve` | `rework` | `split` | `defer` | `escalate`
-- If `rework`: list finding ids to fix (all actionable severities use the same rework + `run` path, including minor/nit)
+- If `rework`: list all actionable finding IDs, including minor and nit
 
-Teamlead records `verdict` and `decision log --phase review` / `verdict`.
+The teamlead records the actual verdict separately from the v2 journal. Replace the placeholders with the actual review decision and rationale (`ai-task decision log --phase review --choice CHOICE --reason "Review evidence" --task-ids TASK-ID --run-ids RUN-ID`) or verdict and rationale (`ai-task decision log --phase verdict --choice VERDICT --reason "Basis for verdict" --task-ids TASK-ID --run-ids RUN-ID`).
 
 ## Post-review (teamlead executes, not you)
 
 | Situation | Teamlead action |
 |-----------|-----------------|
-| Actionable finding | `verdict rework` → `note` → `complete` review run → `run --wait` (retry packet auto-includes `review-findings.md`) → verify → review |
-| Out of scope | `verdict split` → sdlc-backlog-add |
-| Clean | `verdict approve` autonomously (verify passed, no blocking findings); user gate is `escalate` only |
+| Actionable finding | Preserve the findings and record `verdict RUN rework`. Never use `complete` on rejected work. |
+| Out of scope | Record `verdict RUN split` and use sdlc-backlog-add. |
+| Clean | Approve after configured Verify, independent review and project gates pass. Integrate the exact approved revision before `complete`. |
 
-The post-review table above (Situation / Teamlead action) is the one teamlead follows.
+For a single ordinary v2 run, the teamlead chooses the [repair path](../ai-task-teamlead/reference.md#rework-same-task-id).
+
+- **Active worker**. Monitor the existing run. Hold edits and retries while the worker is active or ownership is uncertain.
+- **Current attempt**. After a successful worker exits, the authorized implementer can repair the same worktree while the run remains in `needs_review`. Keep the run ID. The teamlead commits the repair without repeating `worker-done`.
+- **New attempt**. Confirm the worker has stopped and all changes are preserved. Use `supersede RUN --reason REASON` before `run TASK` with a fresh ID. The retry packet carries findings and notes. Verify the transfer of required edits separately.
+
+On a second return for the same cause, combine findings across attempts. Check other consumers of the same rule and report failing and valid cases before handing back the review.
+
+For either repair, name the affected code and tests, attach the results and retain valid unchanged coverage. The teamlead runs `verify --run-id RUN` and `review RUN`, then obtains a fresh independent review of the final SHA, even for a test-only fix. Use `review-session RUN start NEW_ID --revision SHA` at dispatch and `review-session RUN finish NEW_ID` on return. Keep implementation reasoning out of the review. A same-session fallback is preliminary and cannot count as independent review.

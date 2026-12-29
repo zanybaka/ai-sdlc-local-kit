@@ -1,58 +1,51 @@
 #!/usr/bin/env bash
-# Keep each project's AGENTS.md copy in sync with the shared source.
-#
-# Model: a project's AGENTS.md is a REAL file (a copy of the shared source), not
-# a symlink into ai-sdlc-local-kit, which dangles where ai-sdlc-local-kit is absent. In a PRIVATE
-# repository the copy is committed, so it works in cloud/mobile checkouts too. In
-# a PUBLIC repository the copy stays local, in .gitignore, and this script never
-# commits or pushes it. Visibility is
-# read with `gh repo view --json isPrivate`; no answer means public, as the canon
-# says (fail closed). This script refreshes both kinds of copies from the single
-# source.
-#
-# Source of truth: <repo>/context/AGENTS.md.
-# Collection: the folder that CONTAINS the ai-sdlc-local-kit repo (its parent) — derived
-# from this script's own location, no absolute paths.
-#
-# Scan (no project arg): refresh every ALREADY-CONNECTED project in the collection
-#   — one whose AGENTS.md is a symlink to the source or a known copy of it. Projects
-#   with NO AGENTS.md are skipped (connect them with the single-project mode below or
-#   via the bootstrap skill). A project's own unrelated AGENTS.md is never touched.
-# Single project (arg = folder name or path): connect/refresh just that one — this is
-#   what bootstrap calls; it is idempotent (re-running on a current copy is a no-op).
-#
-# Usage:
-#   propagate-agents.sh [<project>]            write fresh copies + per-project review (branch + diff). No git changes.
-#   propagate-agents.sh --check [<project>]    report stale/symlink/missing copies and overrides without the first line, write nothing (exit 1 if any)
-#   propagate-agents.sh --commit [<project>]   write, then commit + push — with an all-or-nothing safety preflight
-#
-# A public project (or one whose visibility gh does not answer) is refreshed in
-# every mode but is never part of a commit: the output names it as a local copy,
-# and warns when its AGENTS.md is still tracked or not ignored.
-#
-# --commit commits every connected PRIVATE project whose AGENTS.md (or the obsolete shared
-# .cursor/rules/writing-style.mdc, or .gitignore) is dirty in git — including copies
-# already materialised by a prior review run. Preflight (Q1): it refuses to commit
-# ANYTHING unless EVERY project it would touch is on its default branch, has no
-# unpushed commits, and a clean index. If any one fails, it lists the offenders and
-# does nothing. Then the CI gate: the canon rule is to push only the fix
-# onto a red default branch, so a project whose default-branch head is red on GitHub
-# Actions is skipped with an explicit line (nothing written, nothing pushed) and the
-# summary lists it; the others sync. No gh, no access or no completed CI run is
-# reported as "ci not checked" and does not block. GH overrides the gh binary.
-#
-# bash 3.2 compatible (macOS default): every array expansion is length-guarded.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Hook-local Git paths would override git -C for both the source and the projects.
+unset CDPATH GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# A gitfile can also point to a separate Git directory in a primary checkout.
+is_linked_worktree() (
+  cd "$1" || exit 2
+  gd="$(git rev-parse --absolute-git-dir)" || exit 2
+  common="$(git rev-parse --git-common-dir)" || exit 2
+  [[ ! "$gd" -ef "$common" ]]
+)
+
+if [[ -f "$REPO/.git" ]]; then
+  if is_linked_worktree "$REPO"; then
+    echo "error: this script is in a linked worktree. Run it from the primary checkout to use its rules and project collection." >&2
+    # With a separate Git directory, the first entry can name the metadata folder.
+    if IFS= read -r -d '' first < <(git -C "$REPO" worktree list --porcelain -z); then
+      primary="${first#worktree }"
+      if [[ -f "$primary/scripts/propagate-agents.sh" ]] &&
+         common="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)" &&
+         [[ "$primary/.git" -ef "$common" && ! "$primary" -ef "$common" ]] &&
+         top="$(git -C "$primary" rev-parse --show-toplevel 2>/dev/null)" &&
+         [[ "$primary" -ef "$top" ]]; then
+        printf 'bash %q --check\n' "$primary/scripts/propagate-agents.sh" >&2
+        exit 1
+      fi
+    fi
+    echo "From the primary checkout root, run: bash scripts/propagate-agents.sh --check" >&2
+    exit 1
+  elif [[ $? == 2 ]]; then
+    echo "error: cannot verify the primary checkout" >&2
+    exit 1
+  fi
+fi
+
 COLLECTION="$(cd "$REPO/.." && pwd)"
 SRC="$REPO/context/AGENTS.md"
+CONVENTIONS_SRC="$REPO/context/AGENTS.conventions.md"
 
 GH="${GH:-gh}"
 
 # Paths this tool is allowed to stage in a project commit.
-COMMIT_PATHS=(AGENTS.md .gitignore .cursor/rules/writing-style.mdc)
+COMMIT_PATHS=(AGENTS.md AGENTS.conventions.md .gitignore .prettierignore .cursor/rules/writing-style.mdc)
+PRETTIER_HELPER="$SCRIPT_DIR/agents-prettier.py"
 
 OVERRIDE_FIRST_LINE='Read AGENTS.md at the repository root first: it is the shared canon, and this file only adds the rules of this repository and wins on conflict.'
 
@@ -69,6 +62,10 @@ done
 
 [[ -f "$SRC" ]] || { echo "error: missing source $SRC" >&2; exit 1; }
 SRC_REAL="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+CONVENTIONS_SRC_REAL=""
+if [[ -f "$CONVENTIONS_SRC" ]]; then
+  CONVENTIONS_SRC_REAL="$(cd "$(dirname "$CONVENTIONS_SRC")" && pwd)/$(basename "$CONVENTIONS_SRC")"
+fi
 
 realp() {
   if command -v python3 >/dev/null 2>&1; then python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"
@@ -78,42 +75,56 @@ realp() {
 
 is_git() { git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
 
-# is_linked_worktree <proj>: its git dir differs from the common dir of the repository.
-is_linked_worktree() {
-  local gd cd
-  gd="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
-  cd="$(git -C "$1" rev-parse --git-common-dir 2>/dev/null)" || return 1
-  cd="$(cd "$1" && cd "$cd" 2>/dev/null && pwd -P)" || return 1
-  [[ "$(cd "$gd" && pwd -P)" != "$cd" ]]
-}
-
-# True if FILE matches ANY committed version of context/AGENTS.md in the ai-sdlc-local-kit
-# repo — i.e. a known (possibly stale) copy of the shared source, safe to refresh.
+# True if FILE matches ANY committed version of SOURCE_REL in the ai-sdlc-local-kit repo —
+# a known (possibly stale) copy of a shared source, safe to refresh.
 is_known_shared_copy() {
-  local file="$1" dest_hash commit blob_hash
+  local file="$1" source_rel="$2" dest_hash commit blob_hash
   dest_hash="$(git -C "$REPO" hash-object "$file" 2>/dev/null)" || return 1
   while IFS= read -r commit; do
-    blob_hash="$(git -C "$REPO" rev-parse "$commit:context/AGENTS.md" 2>/dev/null)" || continue
+    blob_hash="$(git -C "$REPO" rev-parse "$commit:$source_rel" 2>/dev/null)" || continue
     [[ "$blob_hash" == "$dest_hash" ]] && return 0
-  done < <(git -C "$REPO" rev-list HEAD -- context/AGENTS.md 2>/dev/null)
+  done < <(git -C "$REPO" rev-list HEAD -- "$source_rel" 2>/dev/null)
   return 1
+}
+
+# classify_file <dest> <source-rel> <source-abs> <source-real>
+classify_file() {
+  local dest="$1" source_rel="$2" source_abs="$3" source_real="$4" tgt
+  if [[ -L "$dest" ]]; then
+    tgt="$(realp "$dest" 2>/dev/null || true)"
+    [[ "$tgt" == "$source_real" ]] && { echo symlink; return; }
+    echo unknown; return
+  fi
+  if [[ -f "$dest" ]]; then
+    cmp -s "$source_abs" "$dest" && { echo uptodate; return; }
+    is_known_shared_copy "$dest" "$source_rel" && { echo stalecopy; return; }
+    echo unknown; return
+  fi
+  echo absent
 }
 
 # classify <proj> -> uptodate | symlink | stalecopy | absent | unknown
 classify() {
-  local proj="$1" tgt
-  local dest="$proj/AGENTS.md"
-  if [[ -L "$dest" ]]; then
-    tgt="$(realp "$dest" 2>/dev/null || true)"
-    [[ "$tgt" == "$SRC_REAL" ]] && { echo symlink; return; }
+  local proj="$1" agents conventions
+  agents="$(classify_file "$proj/AGENTS.md" context/AGENTS.md "$SRC" "$SRC_REAL")"
+  conventions="skip"
+  if [[ -f "$CONVENTIONS_SRC" ]]; then
+    conventions="$(classify_file "$proj/AGENTS.conventions.md" context/AGENTS.conventions.md "$CONVENTIONS_SRC" "$CONVENTIONS_SRC_REAL")"
+  fi
+  if [[ "$agents" == "unknown" || "$conventions" == "unknown" ]]; then
     echo unknown; return
   fi
-  if [[ -f "$dest" ]]; then
-    cmp -s "$SRC" "$dest" && { echo uptodate; return; }
-    is_known_shared_copy "$dest" && { echo stalecopy; return; }
-    echo unknown; return
+  if [[ "$agents" == "absent" ]]; then
+    [[ "$conventions" == "absent" || "$conventions" == "skip" ]] && echo absent || echo unknown
+    return
   fi
-  echo absent
+  if [[ "$agents" == "uptodate" && ( "$conventions" == "uptodate" || "$conventions" == "skip" ) ]]; then
+    echo uptodate; return
+  fi
+  if [[ "$agents" == "symlink" || "$conventions" == "symlink" ]]; then
+    echo symlink; return
+  fi
+  echo stalecopy
 }
 
 default_branch() {
@@ -193,10 +204,11 @@ review() {
   if is_public "$proj"; then
     echo "    (local copy, never committed — $(wc -l < "$proj/AGENTS.md" | tr -d ' ') lines)"
   elif git -C "$proj" ls-files --error-unmatch AGENTS.md >/dev/null 2>&1; then
-    git -C "$proj" --no-pager diff -- AGENTS.md | sed 's/^/    /' || true
+    git -C "$proj" --no-pager diff -- AGENTS.md AGENTS.conventions.md | sed 's/^/    /' || true
   else
     echo "    (new committed AGENTS.md — $(wc -l < "$proj/AGENTS.md" | tr -d ' ') lines)"
   fi
+  git -C "$proj" --no-pager diff -- .prettierignore | sed 's/^/    /' || true
 }
 
 # Build the target project list (absolute paths).
@@ -278,12 +290,32 @@ if [[ -z "$one" && "$mode" != "check" && -t 0 && ${#unconnected[@]} -gt 0 ]]; th
   done
 fi
 
+# Include projects connected by the interactive prompt as well as existing ones.
+# A byte-for-byte shared copy follows the canon, independently of its formatter.
+format_todo=()
+if ((${#connected[@]})); then
+  for proj in "${connected[@]}"; do
+    if python3 "$PRETTIER_HELPER" needed "$proj"; then
+      format_todo+=("$proj")
+    else
+      helper_status=$?
+      [[ "$helper_status" == "1" ]] || exit "$helper_status"
+    fi
+  done
+fi
+
 if [[ "$mode" == "check" ]]; then
+  format_bad=0
+  if ((${#connected[@]})); then
+    for proj in "${connected[@]}"; do
+      python3 "$PRETTIER_HELPER" check "$proj" || format_bad=1
+    done
+  fi
   if [[ "$override_bad" != "0" ]]; then
     echo "some overrides lack the first line — put it as line 1 of each AGENTS.override.md named above:" >&2
     echo "  $OVERRIDE_FIRST_LINE" >&2
   fi
-  [[ "$stale" == "0" && "$override_bad" == "0" ]] && { echo "all connected copies up to date"; exit 0; }
+  [[ "$stale" == "0" && "$override_bad" == "0" && "$format_bad" == "0" ]] && { echo "all connected copies up to date"; exit 0; }
   [[ "$stale" == "0" ]] || echo "some copies need an update — run: scripts/propagate-agents.sh   (review), then --commit" >&2
   exit 1
 fi
@@ -297,11 +329,22 @@ if ((${#connected[@]})); then
     name="$(basename "$proj")"
     if [[ "$vis" == "public" ]]; then why="public repository"
     else why="visibility unknown: ${vis#unknown }, treated as public"; fi
-    echo "local copy only ($why; AGENTS.md is never committed or pushed): $name"
-    if git -C "$proj" ls-files --error-unmatch AGENTS.md >/dev/null 2>&1; then
-      echo "    warning: AGENTS.md is still tracked in git in $name; the migration out of git is manual (see SETUP_NEW_PROJECT.md)" >&2
-    elif ! git -C "$proj" check-ignore -q AGENTS.md 2>/dev/null; then
-      echo "    warning: AGENTS.md is not in .gitignore of $name; add the line /AGENTS.md" >&2
+    echo "local copy only ($why; shared AGENTS copies are never committed or pushed): $name"
+    shared_files=(AGENTS.md)
+    [[ -f "$CONVENTIONS_SRC" ]] && shared_files+=("AGENTS.conventions.md")
+    tracked_shared=""
+    unignored_shared=""
+    for shared in "${shared_files[@]}"; do
+      if git -C "$proj" ls-files --error-unmatch "$shared" >/dev/null 2>&1; then
+        tracked_shared="$tracked_shared $shared"
+      elif ! git -C "$proj" check-ignore -q "$shared" 2>/dev/null; then
+        unignored_shared="$unignored_shared $shared"
+      fi
+    done
+    if [[ -n "$tracked_shared" ]]; then
+      echo "    warning: shared copies still tracked in git in $name:$tracked_shared; the migration out of git is manual (see SETUP_NEW_PROJECT.md)" >&2
+    elif [[ -n "$unignored_shared" ]]; then
+      echo "    warning: shared copies not in .gitignore of $name:$unignored_shared; add the matching /... lines" >&2
     fi
   done
 fi
@@ -315,6 +358,9 @@ if [[ "$mode" == "commit" ]] && ((${#connected[@]})); then
     member=0
     if ((${#todo[@]})); then
       for t in "${todo[@]}"; do [[ "$t" == "$proj" ]] && { member=1; break; }; done
+    fi
+    if ((${#format_todo[@]})); then
+      for t in "${format_todo[@]}"; do [[ "$t" == "$proj" ]] && { member=1; break; }; done
     fi
     if [[ "$member" == "1" ]] || git_dirty "$proj"; then commit_set+=("$proj"); fi
   done
@@ -333,6 +379,9 @@ if [[ "$mode" == "commit" ]] && ((${#commit_set[@]})); then
     fi
     [[ "$ahead" == "0" ]] || blockers+=("$name: $ahead unpushed commit(s) on '$cur'")
     git -C "$proj" diff --cached --quiet 2>/dev/null || blockers+=("$name: staged changes in the index")
+    if ! prettier_safety="$(python3 "$PRETTIER_HELPER" safe "$proj" 2>&1)"; then
+      blockers+=("$prettier_safety")
+    fi
   done
   if ((${#blockers[@]})); then
     echo "" >&2
@@ -373,12 +422,35 @@ if [[ "$mode" == "commit" ]] && ((${#commit_set[@]})); then
   fi
 fi
 
+# The CI skip applies to formatter configuration too: no writes into a red head.
+if ((${#red_skipped[@]})) && ((${#format_todo[@]})); then
+  kept=()
+  for t in "${format_todo[@]}"; do
+    skip=0
+    for r in "${red_skipped[@]}"; do [[ "$t" == "$r" ]] && { skip=1; break; }; done
+    [[ "$skip" == "1" ]] || kept+=("$t")
+  done
+  format_todo=()
+  if ((${#kept[@]})); then format_todo=("${kept[@]}"); fi
+fi
+
 # Materialise the stale copies.
 if ((${#todo[@]})); then
   for proj in "${todo[@]}"; do
     dest="$proj/AGENTS.md"
     [[ -L "$dest" ]] && rm "$dest"
     cp "$SRC" "$dest"
+    if [[ -f "$CONVENTIONS_SRC" ]]; then
+      conventions_dest="$proj/AGENTS.conventions.md"
+      [[ -L "$conventions_dest" ]] && rm "$conventions_dest"
+      cp "$CONVENTIONS_SRC" "$conventions_dest"
+    fi
+  done
+fi
+if ((${#format_todo[@]})); then
+  for proj in "${format_todo[@]}"; do
+    python3 "$PRETTIER_HELPER" write "$proj"
+    echo "Prettier excludes the shared AGENTS.md: $(basename "$proj")"
   done
 fi
 
@@ -390,9 +462,11 @@ if ((${#public[@]})); then
 fi
 if [[ "$mode" == "commit" ]]; then
   committed=0
+  push_failed=()
   if ((${#commit_set[@]})); then
     for proj in "${commit_set[@]}"; do
       review "$proj"
+      push_rc=0
       (
         cd "$proj"
         for f in "${COMMIT_PATHS[@]}"; do git add -- "$f" 2>/dev/null || true; done
@@ -405,12 +479,19 @@ if [[ "$mode" == "commit" ]]; then
           else
             git rebase --abort 2>/dev/null || true
             echo "    committed, push FAILED (remote diverged — resolve with: git -C '$proj' pull --rebase && git push)" >&2
+            exit 3
           fi
         else
           echo "    nothing to commit"
         fi
-      )
-      committed=$((committed + 1))
+      ) || push_rc=$?
+      if [[ "$push_rc" == "3" ]]; then
+        push_failed+=("$proj")
+      elif [[ "$push_rc" != "0" ]]; then
+        exit "$push_rc"
+      else
+        committed=$((committed + 1))
+      fi
     done
   fi
   skipped_note=""
@@ -418,7 +499,16 @@ if [[ "$mode" == "commit" ]]; then
     skipped_note=", ${#red_skipped[@]} skipped on red CI:"
     for r in "${red_skipped[@]}"; do skipped_note="$skipped_note $(basename "$r")"; done
   fi
-  echo "done (${changed} refreshed, ${committed} projects committed + pushed${skipped_note}${local_note})"
+  failed_note=""
+  if ((${#push_failed[@]})); then
+    failed_note=", ${#push_failed[@]} committed but NOT pushed:"
+    for r in "${push_failed[@]}"; do failed_note="$failed_note $(basename "$r")"; done
+  fi
+  echo "done (${changed} refreshed, ${committed} projects committed + pushed${failed_note}${skipped_note}${local_note})"
+  if ((${#push_failed[@]})); then
+    echo "error: ${#push_failed[@]} project(s) hold the sync commit unpushed; push each one (lines above) and re-run --check" >&2
+    exit 1
+  fi
 else
   if ((${#todo[@]})); then for proj in "${todo[@]}"; do review "$proj"; done; fi
   echo "done (${changed} refreshed — review above; run --commit to commit + push${local_note})"

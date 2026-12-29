@@ -6,7 +6,7 @@ Additional skills when relevant:
 - **sdlc-backlog-add** (improvement tasks in ai-sdlc-local-kit)
 - **ai-task-maintainer** (only if user asks to change `scripts/ai-task.py` this turn)
 - **ai-task-product** (when retro surfaces DoR/backlog gaps → `delivery_feedback`)
-- **lessons-learned** / **kaizen** (incident vs routine tuning)
+- **lessons-learned** for incidents. Use **ai-task-retro** for routine tuning.
 
 ## Task
 
@@ -52,6 +52,6 @@ Then read `.ai-task/packets/retro-YYYY-MM.md`, factual report, and `decisions.js
 
 ## Examples
 
-- «Ревью decisionов из сделанных задач в /Users/me/project»
+- «Ревью decisionов из сделанных задач в ./project»
 - «Retro after M1 delivery, forward-only improvements»
 - «Decision review — was the teamlead journal good enough?»

@@ -1,6 +1,8 @@
 """Project analytics report generator (`ai-task report` dashboard).
 
-python scripts/analytics.py --repo /path/to/project
+`scripts/analytics.py` is a thin shim over this module, so the historical
+entrypoints keep working:
+    python scripts/analytics.py --repo /path/to/project
     python scripts/analytics.py --repo . --output /tmp/out/report.html
     python scripts/analytics.py --repo . --since 7d
     ai-task report                         # via ai-task subcommand
@@ -14,6 +16,7 @@ import importlib
 import importlib.util
 import re
 import subprocess
+import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from html import escape as _escape_html
@@ -78,16 +81,16 @@ SIZE_WEIGHTS = {"S": 2, "M": 3, "L": 5, "": 3}
 SIZE_ORDER = ["S", "M", "L"]
 PRIO_ORDER = ["P0", "P1", "P2", "P3"]
 
-# Recurrence / sibling-rate defaults — mirror ai-task.py and policy [analytics].
+# Recurrence / sibling-rate defaults — mirror ai_task.decisions and policy [analytics].
 # Overridden per repo by .ai-task/policies/default.toml when present.
 SIBLING_MARKERS_DEFAULT = ("sibling of", "regression of", "root cause of", "re-drift")
 SIBLING_WARN_RATE_DEFAULT = 0.5
 
-# Rotated backlog archives (sdlc-backlog-rotate skill) — mirror ai-task.py
-# DEFAULT_BACKLOG_ARCHIVE_GLOB and policy [analytics] archive_glob. The report
+# Rotated backlog archives (sdlc-backlog-rotate skill) — mirror
+# ai_task.decisions DEFAULT_BACKLOG_ARCHIVE_GLOB and policy [analytics] archive_glob. The report
 # and recurrence are AUDIT readers and merge these so delivered history
-# survives rotation; delivery readers (plan / backlog-order /
-# dor) schedule from the active BACKLOG.md only and never read the archive.
+# survives rotation. Delivery checks archived dependencies while scheduling
+# active tasks only.
 ARCHIVE_GLOB_DEFAULT = "backlog/archive/BACKLOG-*.md"
 
 COLORS = {
@@ -271,7 +274,7 @@ def backlog_recurrence(
 ) -> dict:
     """Sibling/regression recurrence over delivered (- [x]) backlog tasks.
 
-    Mirrors ai-task.py ``recurrence_metrics`` so the dashboard surfaces the same
+    Mirrors ``ai_task.decisions.recurrence_metrics`` so the dashboard surfaces the same
     signal without an extra subprocess. Scans full task blocks (title + context
     + DoD), not just titles, since markers usually live in Task Context.
 
@@ -393,6 +396,21 @@ def critical_path(G: nx.DiGraph, tasks: dict) -> list[str]:
 
 
 def load_runs(repo_root: Path) -> tuple[list[dict], dict]:
+    from ai_task import project_mode, runtime_state, state
+
+    try:
+        project = project_mode.resolve_project(repo_root, strict_registration=True)
+        if project.mode == "v2":
+            # Use one verified view for managed retries and manual acceptances.
+            with runtime_state.workflow(project, workspace_reader=True):
+                records = state.load_state(repo_root)["runs"].values()
+            fields = ("id", "task_id", "task_title", "backend", "status", "verdict",
+                      "verify_status", "created_at", "finished_at", "completed_at", "run_sort_key")
+            runs = [{k: row[k] for k in fields if k in row} for row in records]
+            return runs, {"runs": runs}
+    except project_mode.LifecycleError as exc:
+        die(f"Cannot read report history: {exc}")
+
     result = subprocess.run(
         ["ai-task", "--repo", str(repo_root), "status", "--json"],
         capture_output=True,
@@ -404,13 +422,24 @@ def load_runs(repo_root: Path) -> tuple[list[dict], dict]:
 
 
 def parse_dt(s: str | None) -> datetime | None:
-    return datetime.fromisoformat(s) if s else None
+    from ai_task.runs import parse_iso_timestamp
+
+    if isinstance(s, str) and s.strip():
+        try:
+            return parse_iso_timestamp(s)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _run_end(run: dict) -> datetime | None:
+    return parse_dt(run.get("finished_at")) or parse_dt(run.get("completed_at"))
 
 
 def run_duration_s(r: dict) -> float | None:
-    c, f = parse_dt(r.get("created_at")), parse_dt(r.get("finished_at"))
-    if c and f:
-        return max(0.0, (f - c).total_seconds())
+    c, f = parse_dt(r.get("created_at")), _run_end(r)
+    if c and f and c <= f:
+        return (f - c).total_seconds()
     return None
 
 
@@ -430,21 +459,7 @@ _DURATION_RE = re.compile(r"^(\d+)(d|h|m|s)$")
 
 
 def _run_reference_time(run: dict) -> datetime | None:
-    """Return reference time for a run: finished_at → completed_at → created_at."""
-    for key in ("finished_at", "completed_at", "created_at"):
-        raw = run.get(key)
-        if isinstance(raw, str) and raw.strip():
-            try:
-                val = raw.strip()
-                if val.endswith("Z"):
-                    val = val[:-1] + "+00:00"
-                parsed = datetime.fromisoformat(val)
-                if parsed.tzinfo is None:
-                    return parsed.replace(tzinfo=timezone.utc)
-                return parsed.astimezone(timezone.utc)
-            except (ValueError, TypeError):
-                pass
-    return None
+    return _run_end(run) or parse_dt(run.get("created_at"))
 
 
 def parse_since_spec(spec: str) -> datetime:
@@ -490,37 +505,17 @@ def filter_runs_since(runs: list[dict], cutoff: datetime) -> list[dict]:
         ref = _run_reference_time(r)
         if ref is not None and ref >= cutoff:
             result.append(r)
-        elif ref is None:
-            # No timestamp at all — include to avoid silently dropping live runs
-            result.append(r)
     return result
 
 
 def filter_runs_last(runs: list[dict], n: int) -> list[dict]:
-    """Return the N most recent runs sorted by (created_at, run_sort_key).
-
-    Runs without a ``created_at`` timestamp are placed last (treated as oldest)
-    so they do not crowd out timestamped runs.  If N >= len(runs) all runs are
-    returned (preserving order).
-    """
-
-    def _sort_key(r: dict) -> tuple:
-        raw = r.get("created_at") or ""
-        if raw.endswith("Z"):
-            raw = raw[:-1] + "+00:00"
-        try:
-            ts = (
-                datetime.fromisoformat(raw).astimezone(timezone.utc).isoformat()
-                if raw
-                else ""
-            )
-        except (ValueError, TypeError):
-            ts = ""
-        sort_key = str(r.get("run_sort_key") or "")
-        return (ts, sort_key)
-
-    sorted_runs = sorted(runs, key=_sort_key, reverse=True)
-    return sorted_runs[:n]
+    """Rank dated attempts by start, falling back to the known end."""
+    if n < 1:
+        die("--last requires a positive run count")
+    dated = [(ts, r) for r in runs if (ts := parse_dt(r.get("created_at")) or _run_end(r)) is not None]
+    dated.sort(key=lambda pair: (pair[0], str(pair[1].get("run_sort_key") or ""),
+                                 str(pair[1].get("id") or "")), reverse=True)
+    return [r for _, r in dated[:n]]
 
 
 def filter_runs(
@@ -600,8 +595,8 @@ def chart_burndown(runs: list[dict], tasks: dict) -> go.Figure:
     events = sorted(
         parsed
         for r in runs
-        if r.get("status") == "done" and r.get("finished_at")
-        if (parsed := parse_dt(r["finished_at"])) is not None
+        if r.get("status") == "done"
+        if (parsed := _run_end(r)) is not None
     )
     xs = events
     ys = list(range(1, len(xs) + 1))
@@ -618,7 +613,7 @@ def chart_burndown(runs: list[dict], tasks: dict) -> go.Figure:
         )
     )
 
-    if len(xs) >= 2:
+    if len(xs) >= 2 and xs[0] != xs[-1]:
         t0 = xs[0].timestamp()
         xnum = [(x.timestamp() - t0) / 3600 for x in xs]
         c = np.polyfit(xnum, ys, 1)
@@ -661,8 +656,8 @@ def chart_burndown(runs: list[dict], tasks: dict) -> go.Figure:
 def chart_velocity(runs: list[dict]) -> go.Figure:
     buckets: Counter = Counter()
     for r in runs:
-        if r.get("status") == "done" and r.get("finished_at"):
-            dt = parse_dt(r["finished_at"])
+        if r.get("status") == "done":
+            dt = _run_end(r)
             if dt is None:
                 continue
             b = dt.replace(minute=0, second=0, microsecond=0, hour=(dt.hour // 2) * 2)
@@ -686,9 +681,9 @@ def chart_gantt(runs: list[dict]) -> go.Figure:
     done = [
         r
         for r in runs
-        if r.get("status") == "done" and r.get("created_at") and r.get("finished_at")
+        if r.get("status") == "done" and _run_end(r) is not None
     ]
-    done.sort(key=lambda r: r["created_at"])
+    done.sort(key=lambda r: parse_dt(r.get("created_at")) or _run_end(r))
 
     backend_color = {
         "claude": COLORS["claude"],
@@ -700,14 +695,19 @@ def chart_gantt(runs: list[dict]) -> go.Figure:
 
     fig = go.Figure()
     for i, r in enumerate(done):
-        c = parse_dt(r["created_at"])
-        f = parse_dt(r["finished_at"])
-        if c is None or f is None:
-            continue
+        c = parse_dt(r.get("created_at"))
+        f = _run_end(r)
         be = r.get("backend", "?")
         col = backend_color.get(be, "#CBD5E1")
         show_legend = be not in seen_backends
         seen_backends.add(be)
+        if c is None or c >= f:
+            fig.add_trace(go.Scatter(
+                x=[f], y=[i], mode="markers", marker={"color": col, "size": 9},
+                name=be, legendgroup=be, showlegend=show_legend,
+                hovertemplate="Completion only: %{x}<extra></extra>",
+            ))
+            continue
         fig.add_trace(
             go.Scatter(
                 x=[c, f, f, c, c],
@@ -732,7 +732,7 @@ def chart_gantt(runs: list[dict]) -> go.Figure:
         )
 
     fig.update_layout(
-        title="Gantt — all completed runs",
+        title="Gantt — completed runs with known end times",
         xaxis_title="Time (UTC)",
         yaxis={
             "tickvals": list(range(len(done))),
@@ -752,8 +752,8 @@ def chart_gantt(runs: list[dict]) -> go.Figure:
 def chart_heatmap(runs: list[dict]) -> go.Figure:
     grid: dict[tuple[int, int], int] = defaultdict(int)  # (weekday, hour) → count
     for r in runs:
-        if r.get("status") == "done" and r.get("finished_at"):
-            dt = parse_dt(r["finished_at"])
+        if r.get("status") == "done":
+            dt = _run_end(r)
             if dt is None:
                 continue
             grid[(dt.weekday(), dt.hour)] += 1
@@ -832,9 +832,8 @@ def chart_duration_trend(runs: list[dict]) -> go.Figure:
             (parsed, r["duration_s"] / 60)
             for r in runs
             if r.get("status") == "done"
-            and r.get("finished_at")
             and r.get("duration_s")
-            if (parsed := parse_dt(r["finished_at"])) is not None
+            if (parsed := _run_end(r)) is not None
         ],
         key=lambda x: x[0],
     )
@@ -882,11 +881,11 @@ def chart_concurrency(runs: list[dict]) -> go.Figure:
     events: list[tuple[datetime, int]] = []
     for r in runs:
         c = parse_dt(r.get("created_at"))
-        f = parse_dt(r.get("finished_at"))
-        if c:
+        f = _run_end(r)
+        if c and f and c <= f:
+            events.extend([(c, +1), (f, -1)])
+        elif c and r.get("status") in ("running", "paused"):
             events.append((c, +1))
-        if f:
-            events.append((f, -1))
     events.sort(key=lambda e: e[0])
 
     xs, ys, cur = [], [], 0
@@ -956,8 +955,8 @@ def chart_duration_by_backend(runs: list[dict]) -> go.Figure:
 def chart_backend_over_time(runs: list[dict]) -> go.Figure:
     buckets: dict[tuple, int] = defaultdict(int)
     for r in runs:
-        if r.get("status") == "done" and r.get("finished_at"):
-            dt = parse_dt(r["finished_at"])
+        if r.get("status") == "done":
+            dt = _run_end(r)
             if dt is None:
                 continue
             b = dt.replace(minute=0, second=0, microsecond=0, hour=(dt.hour // 2) * 2)
@@ -1164,8 +1163,8 @@ def chart_phase_completion(runs: list[dict]) -> go.Figure:
     """When was the last task in each phase completed?"""
     last_finished: dict[str, datetime] = {}
     for r in runs:
-        if r.get("status") == "done" and r.get("finished_at") and r["phase"] != "?":
-            dt = parse_dt(r["finished_at"])
+        if r.get("status") == "done" and r["phase"] != "?":
+            dt = _run_end(r)
             if dt is None:
                 continue
             p = r["phase"]
@@ -1247,7 +1246,7 @@ def chart_phase_breakdown(tasks: dict) -> tuple[go.Figure, go.Figure, go.Figure]
     m2 = {k: v for k, v in live.items() if v["milestone"] != "M1"}
     return (
         _phase_bar(tasks, "All milestones — task status by phase (incl. archived)"),
-        _phase_bar(m1, "M1 — task status by phase (Phases 0–15)"),
+        _phase_bar(m1, "M1 — task status by phase"),
         _phase_bar(m2, "M2+ — deferred / future scope"),
     )
 
@@ -1255,7 +1254,30 @@ def chart_phase_breakdown(tasks: dict) -> tuple[go.Figure, go.Figure, go.Figure]
 # ── Critical path ─────────────────────────────────────────────────────────
 
 
-def chart_critical_path(cp: list[str], tasks: dict) -> go.Figure:
+def minutes_per_weight(runs: list[dict]) -> float | None:
+    """Median minutes one size-weight unit took on finished runs, or None without data.
+
+    Each finished run's duration is divided by the weight of its size, so the
+    critical path is priced by the pace this repository actually showed.
+    """
+    rates = [
+        r["duration_s"] / 60 / SIZE_WEIGHTS.get(r.get("size") or "", 3)
+        for r in runs
+        if r.get("status") == "done" and r.get("duration_s")
+    ]
+    return float(np.median(rates)) if rates else None
+
+
+def critical_path_label(n: int, weight: int, pace: float | None) -> str:
+    """Task count, plus the time estimate when a measured pace exists."""
+    if pace is None:
+        return f"{n} tasks"
+    return f"{n} tasks · ~{weight * pace / 60:.1f}h at median pace"
+
+
+def chart_critical_path(
+    cp: list[str], tasks: dict, pace: float | None = None
+) -> go.Figure:
     if not cp:
         fig = go.Figure()
         fig.add_annotation(
@@ -1301,7 +1323,7 @@ def chart_critical_path(cp: list[str], tasks: dict) -> go.Figure:
     )
     w = sum(SIZE_WEIGHTS.get(tasks[t]["size"], 3) for t in cp)
     fig.update_layout(
-        title=f"Critical path ({n} tasks · ~{w * 8.7 / 60:.1f}h at median pace)",
+        title=f"Critical path ({critical_path_label(n, w, pace)})",
         template="plotly_white",
         height=260,
         showlegend=False,
@@ -1316,6 +1338,41 @@ def chart_critical_path(cp: list[str], tasks: dict) -> go.Figure:
 # ── Dependency graph ──────────────────────────────────────────────────────
 
 
+# Colors for task id prefixes in the dependency graph. The prefixes belong to the
+# repository, so a prefix gets its color from a hash of its own text: it keeps the color
+# when another prefix appears, and no name is wired into the code.
+PREFIX_PALETTE = (
+    "#3B82F6",
+    "#10B981",
+    "#8B5CF6",
+    "#F59E0B",
+    "#EF4444",
+    "#EC4899",
+    "#06B6D4",
+    "#84CC16",
+    "#F97316",
+    "#6366F1",
+    "#14B8A6",
+    "#A78BFA",
+    "#FB923C",
+    "#94A3B8",
+)
+
+
+def task_prefix(task_id: str) -> str:
+    return task_id.rsplit("-", 1)[0]
+
+
+def prefix_color(prefix: str) -> str:
+    """The palette color of one task id prefix; the same prefix always gets the same color."""
+    return PREFIX_PALETTE[zlib.crc32(prefix.encode("utf-8")) % len(PREFIX_PALETTE)]
+
+
+def prefix_colors(task_ids: list[str]) -> dict[str, str]:
+    """One palette color per task id prefix present."""
+    return {p: prefix_color(p) for p in {task_prefix(t) for t in task_ids}}
+
+
 def chart_dep_graph(tasks: dict, G: nx.DiGraph) -> go.Figure:
     open_ids = {n for n, d in tasks.items() if d["status"] == "open"}
     ctx = set(open_ids)
@@ -1328,22 +1385,6 @@ def chart_dep_graph(tasks: dict, G: nx.DiGraph) -> go.Figure:
     except Exception:  # noqa: BLE001 - graphviz is optional, spring fallback
         pos = nx.spring_layout(sub, seed=42, k=2.5)
 
-    grp_color = {
-        "MODE": "#3B82F6",
-        "TEST": "#10B981",
-        "QA": "#8B5CF6",
-        "PERF": "#F59E0B",
-        "SEC": "#EF4444",
-        "UX": "#EC4899",
-        "A11Y": "#06B6D4",
-        "VIS": "#84CC16",
-        "LAYOUT": "#F97316",
-        "PYBASE": "#6366F1",
-        "PYMODES": "#14B8A6",
-        "SCHEMA": "#A78BFA",
-        "WEBBASE": "#FB923C",
-        "INFRA": "#94A3B8",
-    }
     ex, ey = [], []
     for u, v in sub.edges():
         x0, y0 = pos[u]
@@ -1352,6 +1393,7 @@ def chart_dep_graph(tasks: dict, G: nx.DiGraph) -> go.Figure:
         ey += [y0, y1, None]
 
     nodes = list(sub.nodes())
+    grp_color = prefix_colors(nodes)
     fig = go.Figure()
     fig.add_trace(
         go.Scatter(
@@ -1369,7 +1411,7 @@ def chart_dep_graph(tasks: dict, G: nx.DiGraph) -> go.Figure:
             mode="markers+text",
             marker={
                 "size": [20 if tasks[n]["status"] == "open" else 12 for n in nodes],
-                "color": [grp_color.get(n.split("-")[0], "#CBD5E1") for n in nodes],
+                "color": [grp_color[task_prefix(n)] for n in nodes],
                 "symbol": [
                     "circle" if tasks[n]["status"] == "open" else "circle-open"
                     for n in nodes
@@ -1774,6 +1816,7 @@ def build_report(
     subtitle: str = "",
     recurrence: dict | None = None,
     archive_warnings: list[str] | None = None,
+    time_warnings: list[str] | None = None,
 ) -> str:
     G = build_dag(tasks)  # DAG is deterministic from tasks; no need for a global
     done = sum(1 for t in tasks.values() if t["status"] == "done")
@@ -1797,8 +1840,7 @@ def build_report(
         (
             parsed
             for r in runs
-            if r.get("finished_at")
-            if (parsed := parse_dt(r["finished_at"])) is not None
+            if (parsed := _run_end(r)) is not None
         ),
         default=None,
     )
@@ -1860,7 +1902,7 @@ def build_report(
         if archived
         else ""
     )
-    # only rendered when there is dropped work, so a repo that has
+    # Only rendered when there is dropped work, so a repo that has
     # never canceled anything keeps the tile row it had.
     canceled_stat = (
         '<div class="stat-item" '
@@ -1884,6 +1926,9 @@ def build_report(
             f"<ul>{items}</ul></div>"
         )
 
+    for warning in time_warnings or []:
+        warning_banner += f'<div class="warn-banner" role="alert">{_escape_html(warning)}</div>'
+
     fig_burndown = chart_burndown(runs, tasks)
     fig_velocity = chart_velocity(runs)
     fig_gantt = chart_gantt(runs)
@@ -1901,7 +1946,8 @@ def build_report(
     fig_dur_phase = chart_duration_by_phase(runs)
     fig_dur_prio = chart_duration_by_priority(runs)
     fig_phase_comp = chart_phase_completion(runs)
-    fig_cp = chart_critical_path(cp, tasks)
+    cp_pace = minutes_per_weight(runs)
+    fig_cp = chart_critical_path(cp, tasks, cp_pace)
     fig_dep = chart_dep_graph(tasks, G)
     fig_ph_all, fig_ph_m1, fig_ph_m2 = chart_phase_breakdown(tasks)
 
@@ -1940,7 +1986,7 @@ def build_report(
       <h1 class="page-title">Project Analytics</h1>
       <p class="page-meta">Generated {now_str}</p>
       {window_html}
-      <div class="progress-wrap" title="{done} done of {total} non-deferred">
+      <div class="progress-wrap" title="{done} done of {total} open and done tasks">
         <div class="progress-bar"><div class="progress-fill" style="width:{
         pct
     }%"></div></div>
@@ -2024,7 +2070,7 @@ def build_report(
   {chart_block("Run concurrency", H(fig_concurrency))}
 
   {sec_hd("timeline", 2, "Timeline")}
-  {chart_block("Gantt — all completed runs", H(fig_gantt))}
+  {chart_block("Gantt — completed runs with known end times", H(fig_gantt))}
   {chart_block("Phase completion over time", H(fig_phase_comp))}
   {chart_block("Activity by day and hour (UTC)", H(fig_heatmap))}
 
@@ -2047,13 +2093,13 @@ def build_report(
 
   {sec_hd("backlog", 6, "Backlog by phase")}
   {chart_block("All milestones", H(fig_ph_all))}
-  {chart_block("M1 — Phases 0–15", H(fig_ph_m1))}
+  {chart_block("M1 — live phases", H(fig_ph_m1))}
   {chart_block("M2+ — deferred", H(fig_ph_m2))}
 
   {sec_hd("graph", 7, "Graph & critical path")}
   {
         chart_block(
-            f"Critical path — {len(cp)} tasks · ~{w * 8.7 / 60:.1f}h",
+            f"Critical path — {critical_path_label(len(cp), w, cp_pace)}",
             f'<div class="cp-box">{cp_ids}</div>' + H(fig_cp),
         )
     }
@@ -2117,7 +2163,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Filter run-timeline sections to runs whose reference time "
-            "(finished_at → completed_at → created_at) is >= the cutoff. "
+            "(finished_at, then completed_at, then created_at) is at or after the cutoff. Exclude undated runs. "
             "SPEC accepts: (1) relative duration — e.g. ``7d``, ``24h``, ``30m``; "
             "(2) date only — ``YYYY-MM-DD`` (interpreted as 00:00:00 UTC on that day); "
             "(3) absolute ISO-8601 datetime — e.g. ``2026-05-20T14:00:00Z`` or "
@@ -2132,8 +2178,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help=(
-            "Keep only the N most recent runs (by created_at, tie-break run_sort_key). "
-            "Use when you want «last five deliveries» instead of a calendar window. "
+            "Keep up to N latest dated attempts, including retries, by created_at, "
+            "falling back to finished_at then completed_at. Exclude undated runs. "
             "Mutually exclusive with --since."
         ),
     )
@@ -2147,8 +2193,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Audit reader: active BACKLOG.md merged with rotated archives so delivered
-    # history survives sdlc-backlog-rotate. Delivery readers (plan /
-    # backlog-order / dor) stay active-only.
+    # history survives sdlc-backlog-rotate. Delivery checks archived dependencies and schedules active work only.
     tasks, archive_warnings = load_backlog(repo_root)
     for warning in archive_warnings:
         print(f"WARNING: {warning}")
@@ -2166,25 +2211,40 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    time_warnings = []
+    undated = sum(_run_reference_time(r) is None for r in runs)
+    if undated:
+        scope = "excluded from this window" if args.since or args.last is not None else "omitted from time charts"
+        time_warnings.append(f"Incomplete history: {undated} run(s) with no usable timestamp, {scope}.")
     since_label = ""
     subtitle = ""
     if args.since:
         cutoff = parse_since_spec(args.since)
         total_runs = len(runs)
         runs = filter_runs_since(runs, cutoff)
-        since_label = f"Runs since {cutoff.strftime('%Y-%m-%d %H:%M UTC')}"
+        since_label = f"Runs since {cutoff.isoformat()}"
         print(f"Window: {since_label} ({len(runs)} of {total_runs} runs)")
     elif args.last is not None:
         total_runs = len(runs)
         runs = filter_runs_last(runs, args.last)
         subtitle = f"Last {args.last} runs"
-        if total_runs < args.last:
+        if len(runs) < args.last:
             print(
-                f"Note: --last {args.last} requested but only {total_runs} runs available; "
-                f"using all {total_runs}."
+                f"Note: --last {args.last} requested but only {len(runs)} dated runs available; "
+                f"using all {len(runs)}."
             )
         else:
             print(f"Window: {subtitle} ({len(runs)} of {total_runs} runs)")
+
+    done = [r for r in runs if r.get("status") == "done"]
+    missing_end = sum(_run_end(r) is None for r in done)
+    missing_start = sum(_run_end(r) is not None and r["duration_s"] is None for r in done)
+    if missing_end:
+        time_warnings.append(f"Incomplete charts: {missing_end} done run(s) lack a valid end time.")
+    if missing_start:
+        time_warnings.append(f"Gantt shows completion only for {missing_start} run(s) without a valid start time.")
+    for warning in time_warnings:
+        print(f"WARNING: {warning}")
 
     recurrence = load_recurrence(repo_root)
 
@@ -2201,6 +2261,7 @@ def main(argv: list[str] | None = None) -> int:
             subtitle=subtitle,
             recurrence=recurrence,
             archive_warnings=all_archive_warnings,
+            time_warnings=time_warnings,
         )
     )
     sib_rate = recurrence.get("sibling_rate")

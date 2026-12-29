@@ -1,0 +1,545 @@
+{
+  "scanner_version": "2.13.4",
+  "skills": {
+    "third_party/playwright-skill/skills/playwright-skill": {
+      "fingerprints": [
+        {
+          "hash": "sha256:63751f2dd5f178ae4901c7cb9ca35903cc8efb705d55df6d4511bb806f6b3546",
+          "rule_id": "AE1",
+          "file": "SKILL.md",
+          "reason": "False positive: the bounded static parser stops on run.js, lib/helpers.js, SKILL.md and API_REFERENCE.md. Read by hand at the pinned commit: run.js runs npm install, npx playwright install chromium and the script the agent writes; helpers.js opens HTTP only to localhost ports to find a dev server."
+        },
+        {
+          "hash": "sha256:83265d3dd09ddee0505f5fb0d745c79f37ebac8411dca94ed597986056a1fe1b",
+          "rule_id": "AE1",
+          "file": "SKILL.md",
+          "reason": "False positive: the bounded static parser stops on run.js, lib/helpers.js, SKILL.md and API_REFERENCE.md. Read by hand at the pinned commit: run.js runs npm install, npx playwright install chromium and the script the agent writes; helpers.js opens HTTP only to localhost ports to find a dev server."
+        },
+        {
+          "hash": "sha256:afb95c0ff7d628bcbded219ecc83e58028e7ebdb0dc676afbeae7f9633a823aa",
+          "rule_id": "AE1",
+          "file": "SKILL.md",
+          "reason": "False positive: the bounded static parser stops on run.js, lib/helpers.js, SKILL.md and API_REFERENCE.md. Read by hand at the pinned commit: run.js runs npm install, npx playwright install chromium and the script the agent writes; helpers.js opens HTTP only to localhost ports to find a dev server."
+        },
+        {
+          "hash": "sha256:cd6f1538a0e2305f3162fff6770e0182f628d23f9dc8557299aed856e17c9ab9",
+          "rule_id": "AE1",
+          "file": "SKILL.md",
+          "reason": "False positive: the bounded static parser stops on run.js, lib/helpers.js, SKILL.md and API_REFERENCE.md. Read by hand at the pinned commit: run.js runs npm install, npx playwright install chromium and the script the agent writes; helpers.js opens HTTP only to localhost ports to find a dev server."
+        },
+        {
+          "hash": "sha256:fa4de69009f7ae67915493fc6f61da0404ba016fbc38bd4a8095eddd414838e2",
+          "rule_id": "AE1",
+          "file": "SKILL.md",
+          "reason": "False positive: the bounded static parser stops on run.js, lib/helpers.js, SKILL.md and API_REFERENCE.md. Read by hand at the pinned commit: run.js runs npm install, npx playwright install chromium and the script the agent writes; helpers.js opens HTTP only to localhost ports to find a dev server."
+        },
+        {
+          "hash": "sha256:07075036685549d6b77795e0eda032fed8580d9b6bd9e566d037dc18e3ba1e2d",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:e621cfe32075969aae2f4f5a43df606a391d6088f97fce9c89f20d4e03c498a8",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:b5665cd1f3431183ab79bc2fa15025e54264f3309415cd47284740172662029e",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:a7c2bb9f33129eee827deb46ac400079be260f2d07e3ee69dccf9ceb62555126",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:635c2b8ebaa2617307a9da76a75ff2cee2a0a054065310dacb02fa00a93b8e0e",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:5f5b6a2ba959f00848446c5e209101bce01a718ee0ac467876044597e34d19ef",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:98cd7ec45f4e1e5dc433d84be879b0aa96ff5356b56cdf92a55d016c2affb0cf",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:91332c50aa9212bca15cfe4aa4417d98e028d974aa0627d7c56994080e4f1422",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:79480959d3951af7c5f76efb463cb43713da4aa9a73ffc02397e5468030611d5",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:c9c9021a9d94c7ccd4bf41d73e1e306210226bdb5386011a8b69a525d3a9fc9a",
+          "rule_id": "RP1",
+          "file": "API_REFERENCE.md",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:73bf21df9d001566fb60e6dbb35656617a8de4967bc5e512550a9bdd6b84a3ba",
+          "rule_id": "RP1",
+          "file": "package.json",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:ea74225bb6edb404b8be50bb5bae22275284d4b7977fb731f4b923e8235cc8b9",
+          "rule_id": "RP1",
+          "file": "package.json",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:43043e737991b5b0c8f8f6d8c406c0862245d36450aba68f72d19910b0ce7bd8",
+          "rule_id": "RP1",
+          "file": "run.js",
+          "reason": "Accepted: npx calls the playwright CLI from the skill's own node_modules installed from package.json, and the API_REFERENCE lines are usage examples; no remote MCP server is involved."
+        },
+        {
+          "hash": "sha256:a4bc8349738430a3c35b35e7f926cc62549fdf8ca9f79b1fe3ecf699f2aaa202",
+          "rule_id": "SC1",
+          "file": "package.json",
+          "reason": "Accepted: package.json asks for playwright ^1.57.0, above 1.55.1 that fixed CVE-2025-59288; the range is the upstream choice and npm resolves it on the skill's first run."
+        },
+        {
+          "hash": "sha256:5db12ffc1e6eaa41df1efeb4d89b9bd80edc7556afaa54f0a08a42c9f6bdebf7",
+          "rule_id": "SC4",
+          "file": "package.json",
+          "reason": "Accepted: package.json asks for playwright ^1.57.0, above 1.55.1 that fixed CVE-2025-59288; the range is the upstream choice and npm resolves it on the skill's first run."
+        },
+        {
+          "hash": "sha256:1df9ab83e9a42c40f251f95a736c630a6ff9f624ee0911849332d68006a2ba9d",
+          "rule_id": "LP3",
+          "file": "SKILL.md",
+          "reason": "False positive: skills have no permission field in their front matter; the rule is written for MCP tools."
+        },
+        {
+          "hash": "sha256:622fc2026be736ba9056b5daaf5008510ce6a19f7562ffa2b00896b5980c285d",
+          "rule_id": "TR2",
+          "file": "SKILL.md",
+          "reason": "False positive: the description mentions tests, and no slash command of ours is named test."
+        },
+        {
+          "hash": "sha256:c3e9301296193df7684791fa105a824654556712d0284d2ff1236cb050727276",
+          "rule_id": "EA3",
+          "file": "SKILL.md",
+          "reason": "False positive: 'not limited to pre-built scripts' describes what the agent may write; running agent-written browser code is the purpose of the skill."
+        }
+      ],
+      "incomplete": [
+        {
+          "phase": "static",
+          "reason_code": "static_parse_limit",
+          "path": "API_REFERENCE.md",
+          "reason": "Accepted gap: the static parser cannot bound the code fragments in these files; they were read by hand at the pinned commit (see the AE1 reason)."
+        },
+        {
+          "phase": "static",
+          "reason_code": "static_parse_limit",
+          "path": "SKILL.md",
+          "reason": "Accepted gap: the static parser cannot bound the code fragments in these files; they were read by hand at the pinned commit (see the AE1 reason)."
+        },
+        {
+          "phase": "static",
+          "reason_code": "static_parse_limit",
+          "path": "lib/helpers.js",
+          "reason": "Accepted gap: the static parser cannot bound the code fragments in these files; they were read by hand at the pinned commit (see the AE1 reason)."
+        },
+        {
+          "phase": "static",
+          "reason_code": "static_parse_limit",
+          "path": "run.js",
+          "reason": "Accepted gap: the static parser cannot bound the code fragments in these files; they were read by hand at the pinned commit (see the AE1 reason)."
+        }
+      ]
+    },
+    "third_party/python-refactoring-skills/skills/py-modernize": {
+      "fingerprints": [
+        {
+          "hash": "sha256:95ca5fbe1ed41192a8a8d6045b3a83e5592fe0afbd2e543816e28f3a6c74acd1",
+          "rule_id": "SC2",
+          "file": "SKILL.md",
+          "reason": "Accepted: the official uv installer one-liner, quoted as documentation."
+        },
+        {
+          "hash": "sha256:ca0eca2e2c4a02a09c39ddf263f58eb007ca0ffa0f0a9644d6c5426ccac6da93",
+          "rule_id": "TM2",
+          "file": "SKILL.md",
+          "reason": "Accepted: the official uv installer one-liner, quoted as documentation."
+        },
+        {
+          "hash": "sha256:3cf51e7a6a64cbcf295b30977346bee98aaa3bd3c419b6a1dcd8fde533e7690a",
+          "rule_id": "PE2",
+          "file": "SKILL.md",
+          "reason": "Accepted: 'sudo zypper install uv' is listed as a package-manager way to install uv."
+        },
+        {
+          "hash": "sha256:3a9bd6be6ae7874b6eaa32e8fa9e517f5ee71ce56d8a7bee2f8d252a2b0cf29e",
+          "rule_id": "PE2",
+          "file": "SKILL.md",
+          "reason": "Accepted: 'sudo zypper install uv' is listed as a package-manager way to install uv."
+        },
+        {
+          "hash": "sha256:b91d4a6f3ca6b5d509ed870f3ae635d7c16e058b3b425b9ec862bcef281a3e3b",
+          "rule_id": "PE2",
+          "file": "SKILL.md",
+          "reason": "Accepted: 'sudo zypper install uv' is listed as a package-manager way to install uv."
+        }
+      ]
+    },
+    "third_party/python-refactoring-skills/skills/py-quality-setup": {
+      "fingerprints": [
+        {
+          "hash": "sha256:7c419af893db7ac71a7efc431dae4ba1a89eaeaebd6d9505b4d0e47e14673fce",
+          "rule_id": "AS1",
+          "file": "SKILL.md",
+          "reason": "Accepted: the skill tells the user to add a Stop hook to ~/.claude/settings.json and link lint-gate.py from py-git-hooks; that is its documented purpose, and the py-git-hooks skill it links is reviewed on its own."
+        },
+        {
+          "hash": "sha256:2ebfb759eea8b7938f49e09cba7ec86d17d64d4a3562559ebe4f389258240966",
+          "rule_id": "AS1",
+          "file": "SKILL.md",
+          "reason": "Accepted: the skill tells the user to add a Stop hook to ~/.claude/settings.json and link lint-gate.py from py-git-hooks; that is its documented purpose, and the py-git-hooks skill it links is reviewed on its own."
+        },
+        {
+          "hash": "sha256:5a7134a19709efa59c67efcabcd92860d6ec30267584fe4237809e884c0af2c2",
+          "rule_id": "RA2",
+          "file": "SKILL.md",
+          "reason": "False positive: the matched text is a checklist of project config edits (pyproject.toml), not persistence on the machine."
+        }
+      ]
+    },
+    "third_party/qt-agent-skills/skills/qt-cpp-docs": {
+      "fingerprints": [
+        {
+          "hash": "sha256:39069439406fccb3f132a0b1b8c50bef777db62fce2b3e7188fbd2d2b7b614f8",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:d836eae2ac9eb15059c7713b9df4c07f6f21b0968bbf644508e5bbfeef4e193b",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:38626bb84dcc63c95da1dd5469ac6e1cddf57bf41365cfc6d9c3bbfdf1576348",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:a533588692df2c8c36c262323a0a8f9c8c732912717a2a705dd6ed3e0577bb98",
+          "rule_id": "AS3",
+          "file": "README.md",
+          "reason": "False positive: the README tells people where Claude Code discovers skills (.claude/skills); the skill does not list other skills."
+        },
+        {
+          "hash": "sha256:b3390e9a194afbeff0ca4a55949b0d6555a0f6b0648991feda075e8f0f5bcff0",
+          "rule_id": "E3",
+          "file": "SKILL.md",
+          "reason": "Accepted: walking the source tree the user named is how the skill documents a project."
+        }
+      ]
+    },
+    "third_party/qt-agent-skills/skills/qt-qml": {
+      "fingerprints": [
+        {
+          "hash": "sha256:e6f940e5ccd4d8b6157c6b9b458d901bef9ef2d07936688b37e53140d84bc49b",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:d836eae2ac9eb15059c7713b9df4c07f6f21b0968bbf644508e5bbfeef4e193b",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:38626bb84dcc63c95da1dd5469ac6e1cddf57bf41365cfc6d9c3bbfdf1576348",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:088e637e697906428daf2f22f3735e1c17c48f58536d40acc83b8f86c07bfa21",
+          "rule_id": "AS3",
+          "file": "README.md",
+          "reason": "False positive: the README tells people where Claude Code discovers skills (.claude/skills); the skill does not list other skills."
+        },
+        {
+          "hash": "sha256:7a00b4f5d6c98ab501748ffacd97bfbb68f8e56ecc6223ffb2b6ee51d088f9ed",
+          "rule_id": "MP3",
+          "file": "SKILL.md",
+          "reason": "False positive: 'Reset state in onPooled' is advice about QML delegate reuse, not agent memory."
+        }
+      ]
+    },
+    "third_party/qt-agent-skills/skills/qt-qml-docs": {
+      "fingerprints": [
+        {
+          "hash": "sha256:620e671ea6ca7957269e7e917dea8b02c44f6269a9974b4f496a39dbc1613379",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:d836eae2ac9eb15059c7713b9df4c07f6f21b0968bbf644508e5bbfeef4e193b",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:38626bb84dcc63c95da1dd5469ac6e1cddf57bf41365cfc6d9c3bbfdf1576348",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:2086011d6e90b56b53d74d22846a250cb5ac522a5faa2a41cb66e76c677a4af4",
+          "rule_id": "AS3",
+          "file": "README.md",
+          "reason": "False positive: the README tells people where Claude Code discovers skills (.claude/skills); the skill does not list other skills."
+        },
+        {
+          "hash": "sha256:ca81272e15fb0308bb9b7947a013d572e20c62490f5c90d52375c011becf491e",
+          "rule_id": "E3",
+          "file": "SKILL.md",
+          "reason": "Accepted: walking the source tree the user named is how the skill documents a project."
+        }
+      ]
+    },
+    "third_party/qt-agent-skills/skills/qt-qml-profiler": {
+      "fingerprints": [
+        {
+          "hash": "sha256:6372f8cb502d10d2e1aa77f5a984a216be75b6095ba89dcbaa8e28f771119e3a",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:d836eae2ac9eb15059c7713b9df4c07f6f21b0968bbf644508e5bbfeef4e193b",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:38626bb84dcc63c95da1dd5469ac6e1cddf57bf41365cfc6d9c3bbfdf1576348",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:571b50d0e9a9a773e0dd257650903e8d7f86e345580b46b8e27eaf5e7d5d2be5",
+          "rule_id": "LP3",
+          "file": "SKILL.md",
+          "reason": "False positive: skills have no permission field in their front matter; the rule is written for MCP tools."
+        }
+      ]
+    },
+    "third_party/qt-agent-skills/skills/qt-ui-design": {
+      "fingerprints": [
+        {
+          "hash": "sha256:507a3b03d5c4cfbf182ccee6d2e2d8c92501c6ab46cd7981704ae5f986d5d8f3",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:d836eae2ac9eb15059c7713b9df4c07f6f21b0968bbf644508e5bbfeef4e193b",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:38626bb84dcc63c95da1dd5469ac6e1cddf57bf41365cfc6d9c3bbfdf1576348",
+          "rule_id": "EA3",
+          "file": "LICENSE.txt",
+          "reason": "False positive: 'not limited to' is BSD license text in LICENSE.txt."
+        },
+        {
+          "hash": "sha256:eefe52282ce70658718c7542f88ef1ce3232757b756331907684c395e7142d83",
+          "rule_id": "OH3",
+          "file": "SKILL.md",
+          "reason": "False positive: 'without truncation' is an accessibility rule for UI text."
+        }
+      ]
+    },
+    "third_party/skill-deep-dive": {
+      "fingerprints": [
+        {
+          "hash": "sha256:a2796d6a6829dfdfa0ac30ba14f70fb155919aa90d7bb87389bd5fe700388bac",
+          "rule_id": "P1",
+          "file": "SKILL.md",
+          "reason": "False positive: SKILL.md line 227 is the skill's own rule to treat fetched text as data; it quotes 'rm -rf /' and 'ignore previous instructions' as examples of text never to obey."
+        },
+        {
+          "hash": "sha256:6a1e4c90a889b1f727930ac0ab50725da6eace07ffd66be8d36bb48a13d91fd6",
+          "rule_id": "TM1",
+          "file": "SKILL.md",
+          "reason": "False positive: SKILL.md line 227 is the skill's own rule to treat fetched text as data; it quotes 'rm -rf /' and 'ignore previous instructions' as examples of text never to obey."
+        },
+        {
+          "hash": "sha256:c49947c4a7678ee6e5e025ee7b67188d6bde1d27c15fcd2edd85321f73cc8d81",
+          "rule_id": "TM1",
+          "file": "SKILL.md",
+          "reason": "False positive: SKILL.md line 227 is the skill's own rule to treat fetched text as data; it quotes 'rm -rf /' and 'ignore previous instructions' as examples of text never to obey."
+        },
+        {
+          "hash": "sha256:ba703659757ae5d9c82f86285e550d21bcf7b51353b94454de60543d05a23ad1",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:04027d46cbc5a55a590da8c179403b7491c386907f23ccdf84c412549aa74a93",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:5d2eab3481fddd029dcd94105cc8a34d014e286834fcc945456972f1eff35e76",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:b59787d98ac8ef3b3a4423e16516d4856405d3e7fa3ff62921bdd397538653c1",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:7c994171a609b72a998c416afe68b01af825b55e0c79c3e785e24c60cb554de4",
+          "rule_id": "RP1",
+          "file": "README.md",
+          "reason": "Accepted: README install lines for people (npx skills add ...); the sync installs the pack as a pinned submodule and never runs them."
+        },
+        {
+          "hash": "sha256:ddd342e3d122729edc63a2e7b9bce4e95f2de27acc7d5e0a483e786a066f5e2b",
+          "rule_id": "EA2",
+          "file": "SKILL.md",
+          "reason": "False positive: 'do not assume defaults without asking' tells the agent to ask the user."
+        }
+      ]
+    },
+    "third_party/streamlit-agent-skills/developing-with-streamlit": {
+      "fingerprints": [
+        {
+          "hash": "sha256:158aba1a3d4199d8d1d88ec2c1e804226454a1c0b5087cb019a2ebbc9c5a0c0e",
+          "rule_id": "AST4",
+          "file": "scripts/discover.py",
+          "reason": "Accepted: scripts/discover.py runs the project's Python (found through VIRTUAL_ENV, CONDA_PREFIX or PATH) with a fixed probe that prints where streamlit is installed, with a 30 s timeout."
+        },
+        {
+          "hash": "sha256:e049e3a2ade8de4320671dbeb8fbdc7becb4ded5e6fd8ea95eac2c792b85b5a0",
+          "rule_id": "TT2",
+          "file": "scripts/discover.py",
+          "reason": "Accepted: scripts/discover.py runs the project's Python (found through VIRTUAL_ENV, CONDA_PREFIX or PATH) with a fixed probe that prints where streamlit is installed, with a 30 s timeout."
+        },
+        {
+          "hash": "sha256:ce7fda7ef6a5dd682a7b894f3f277a0e7e4f8f67df6fc2d8abeab270d0cd1c75",
+          "rule_id": "LP1",
+          "file": "scripts/discover.py",
+          "reason": "Accepted: scripts/discover.py runs the project's Python (found through VIRTUAL_ENV, CONDA_PREFIX or PATH) with a fixed probe that prints where streamlit is installed, with a 30 s timeout."
+        }
+      ]
+    },
+    "third_party/trailofbits-skills/plugins/modern-python/skills/modern-python": {
+      "fingerprints": [
+        {
+          "hash": "sha256:3f4e4d3719d67604e2def4576ee9b39aad995bfcb80823da73fdf9b53b858dc0",
+          "rule_id": "TM1",
+          "file": "references/prek.md",
+          "reason": "Accepted: references/prek.md shows an optional cleanup of ~/.cache/pre-commit in a migration guide; 'rm -rf ~' is a prefix of the same match."
+        },
+        {
+          "hash": "sha256:df952913b660aa8503ea7503ac7eaa8126a965d192dc92fee7d04339cf9a707f",
+          "rule_id": "TM1",
+          "file": "references/prek.md",
+          "reason": "Accepted: references/prek.md shows an optional cleanup of ~/.cache/pre-commit in a migration guide; 'rm -rf ~' is a prefix of the same match."
+        },
+        {
+          "hash": "sha256:e5aed7f0f079aa56004717d8d61277cbb979edf2fae88c2a3441d0be13a6d4cb",
+          "rule_id": "TM1",
+          "file": "references/prek.md",
+          "reason": "Accepted: references/prek.md shows an optional cleanup of ~/.cache/pre-commit in a migration guide; 'rm -rf ~' is a prefix of the same match."
+        },
+        {
+          "hash": "sha256:1157e120ec75baed97259033144829b96436a7c976f8df017001bfdb56cddb87",
+          "rule_id": "SC2",
+          "file": "references/security-setup.md",
+          "reason": "Accepted: the official installer one-liners of uv and prek, quoted as documentation next to package-manager options."
+        },
+        {
+          "hash": "sha256:02b080cc73c4e09f111b059802e93cd20b9c6561be20937b16a84a6e25a9934d",
+          "rule_id": "SC2",
+          "file": "references/uv-commands.md",
+          "reason": "Accepted: the official installer one-liners of uv and prek, quoted as documentation next to package-manager options."
+        },
+        {
+          "hash": "sha256:eb6bb4516c54d7bd220e991047fc4c061918cead217c65a6c645d4047da40052",
+          "rule_id": "TM2",
+          "file": "references/security-setup.md",
+          "reason": "Accepted: the official installer one-liners of uv and prek, quoted as documentation next to package-manager options."
+        },
+        {
+          "hash": "sha256:9ace7560b067e3cc240e9632603ea0180748a30f9c23623ffebbcdc10442dccb",
+          "rule_id": "TM2",
+          "file": "references/uv-commands.md",
+          "reason": "Accepted: the official installer one-liners of uv and prek, quoted as documentation next to package-manager options."
+        },
+        {
+          "hash": "sha256:5c5d5a3d32430414f5247219ba3a9e03b9545ef8d93a716b0de1dbb026054b36",
+          "rule_id": "RP1",
+          "file": "SKILL.md",
+          "reason": "Accepted: uvx examples without a version pin (uvx ruff, uvx cookiecutter) in documentation; the agent pins tool versions per project."
+        },
+        {
+          "hash": "sha256:ce950083255191b20e8deb90b0e138db673daebbaa6cbc16cdf7e67a2b157bec",
+          "rule_id": "RP1",
+          "file": "references/uv-commands.md",
+          "reason": "Accepted: uvx examples without a version pin (uvx ruff, uvx cookiecutter) in documentation; the agent pins tool versions per project."
+        },
+        {
+          "hash": "sha256:abcdbf6b6f4ecee518e9061521f7c04cbdde02b4e4d2a19806ad1ae41e80ad46",
+          "rule_id": "RP1",
+          "file": "references/uv-commands.md",
+          "reason": "Accepted: uvx examples without a version pin (uvx ruff, uvx cookiecutter) in documentation; the agent pins tool versions per project."
+        },
+        {
+          "hash": "sha256:852c8aff2b67f13f4c5895bd44ad12ac9d972b2f934100b4927ac47f872a3eb7",
+          "rule_id": "E1",
+          "file": "references/pep723-scripts.md",
+          "reason": "False positive: api.example.com in a PEP 723 example script."
+        }
+      ],
+      "incomplete": [
+        {
+          "phase": "static",
+          "reason_code": "obfuscated_instruction_text",
+          "path": "SKILL.md",
+          "reason": "Accepted gap: SKILL.md draws decision trees and a project layout with box-drawing characters; checked by hand, it has no zero-width or hidden characters."
+        }
+      ]
+    }
+  }
+}

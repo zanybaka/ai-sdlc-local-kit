@@ -34,8 +34,8 @@ QUOTA_STALE_AFTER_MIN = 20  # quota snapshot older than this shows its age in th
 # backlog_stats and backlog_fully_delivered cannot drift apart.
 OPEN_TASK_RE = re.compile(r"^\- \[ \]", re.MULTILINE)  # - [ ] open
 CLOSED_TASK_RE = re.compile(
-    r"^\- \[[x~]\]", re.MULTILINE
-)  # - [x] done / - [~] deferred
+    r"^\- \[[x~c]\]", re.MULTILINE
+)  # - [x] done / - [~] deferred / - [c] canceled
 
 # File-per-task store: in a migrated repo the root BACKLOG.md is
 # a generated index and the task blocks live one-per-file in backlog/tasks/.
@@ -43,8 +43,10 @@ CLOSED_TASK_RE = re.compile(
 # parser; it reads the layout convention instead: the FIRST checkbox line of a
 # task file is that task's status.
 TASKS_DIR_REL = "backlog/tasks"
-CHECKBOX_STATUS_RE = re.compile(r"^\- \[([ x~])\]")
-DIFF_TASK_ID_RE = re.compile(r"\[?([A-Z][A-Z0-9]+-\d+)")
+CHECKBOX_STATUS_RE = re.compile(r"^\- \[([ x~c])\]")
+_TASK_ID = r"([A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-\d+)"
+DIFF_TASK_ID_RE = re.compile(rf"\[?{_TASK_ID}")
+DONE_TASK_ID_RE = re.compile(rf"\*{{0,2}}\[?{_TASK_ID}\]?\*{{0,2}}")
 
 
 def _task_file_statuses(cwd: Path) -> list[str]:
@@ -285,7 +287,7 @@ def backlog_stats(cwd: Path, session_start_ts: str | None) -> dict:
         for line in diff.stdout.splitlines():
             if line.startswith("+- [x]"):
                 raw = line[6:].strip()
-                m = re.match(r"\*{0,2}\[?([A-Z][A-Z0-9]+-\d+)\]?\*{0,2}", raw)
+                m = DONE_TASK_ID_RE.match(raw)
                 completed.append(m.group(1) if m else raw[:50])
             elif line.startswith("+- [ ]"):
                 m = DIFF_TASK_ID_RE.match(line[6:].strip())
@@ -323,16 +325,6 @@ def backlog_fully_delivered(cwd: Path) -> bool:
     return not OPEN_TASK_RE.search(text) and bool(CLOSED_TASK_RE.search(text))
 
 
-# ── ai-task awareness ───────────────────────────────────────────────────────────
-#
-# Teamlead runs fire this hook from inside an ISOLATED git worktree at
-# <main-repo>/.ai-task/worktrees/<run-id>. Two consequences the helpers below
-# correct: (1) a worktree's `.git` is a FILE (a gitdir pointer), so the old
-# "walk up to the first dir containing .git" stopped INSIDE the worktree and
-# never reached the real repo's .ai-task — silently dropping the quota line and
-# the 🏁 lease guard for every worktree run. (2) cwd.name is the opaque run-id
-# dir, not the project. We resolve the real repo root and read the run's own
-# record from the main-repo state.json (the worktree dir name IS the run id).
 
 _WORKTREE_MARKER = "/.ai-task/worktrees/"
 
@@ -439,9 +431,8 @@ def ai_task_run_active(cwd: Path) -> bool:
     whether its top-level `leases` map is non-empty — a leased run means work
     continues, so the caller should not claim the backlog is finished.
 
-    `review_queue` is deliberately NOT consulted: it is not cleared on run
-    completion (one repo carried 240 stale entries), so a non-empty queue does
-    not mean work is pending. Do not "fix" this by re-adding that check.
+    A queued review alone does not establish that a worker holds a lease.
+    Check the leases directly.
     """
     state = _ai_task_file(cwd, "state.json")
     if not state:
@@ -772,7 +763,7 @@ def run_background(data_file: str) -> None:
         mark_notified(session_id)
         return
 
-    # ai-task sends its OWN authoritative outcome ping at verdict (Level B); when
+    # ai-task sends its OWN authoritative outcome ping at verdict; when
     # that is enabled it exports AI_TASK_SUPPRESS_STOP_PING in the headless child
     # env so this hook does not double-ping. Gate on BOTH the env var AND this
     # actually being an ai-task worktree run, so a nested/interactive sub-session

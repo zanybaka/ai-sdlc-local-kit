@@ -2,22 +2,35 @@
   "packs": [
     {
       "path": "third_party/python-refactoring-skills",
-      "repo": "https://github.com/l-mb/python-refactoring-skills"
+      "repo": "https://github.com/l-mb/python-refactoring-skills",
+      "skillPaths": [
+        "skills/py-code-health",
+        "skills/py-complexity",
+        "skills/py-modernize",
+        "skills/py-quality-setup",
+        "skills/py-refactor",
+        "skills/py-security",
+        "skills/py-test-quality"
+      ],
+      "revision": "b08357109fe81821decc100c8ea73ea2e3add08b"
     },
     {
       "path": "third_party/streamlit-agent-skills",
-      "repo": "https://github.com/streamlit/agent-skills"
+      "repo": "https://github.com/streamlit/agent-skills",
+      "revision": "d84e3344dade2b689f3d9164f55f346106344dfd"
     },
     {
       "path": "third_party/qt-agent-skills",
-      "repo": "https://github.com/TheQtCompanyRnD/agent-skills"
+      "repo": "https://github.com/TheQtCompanyRnD/agent-skills",
+      "revision": "23772fa2264b3ff1037a96164b2c28d2b29a4c2f"
     },
     {
       "path": "third_party/trailofbits-skills",
       "repo": "https://github.com/trailofbits/skills",
       "skillPaths": [
         "plugins/modern-python/skills/modern-python"
-      ]
+      ],
+      "revision": "a56045e9ae00b3506cacefea0f672aab0a1a6e3c"
     },
     {
       "path": "third_party/skill-deep-dive",
@@ -27,29 +40,18 @@
           "path": ".",
           "name": "skill-deep-dive"
         }
-      ]
-    },
-    {
-      "path": "third_party/adr-skill",
-      "repo": "https://github.com/skillrecordings/adr-skill",
-      "skillPaths": [
-        "skills/adr-skill"
-      ]
+      ],
+      "revision": "2a37cb0a674eb4dbe7be70ce861de65cbc5484b2"
     },
     {
       "path": "third_party/playwright-skill",
-      "repo": "https://github.com/lackeyjb/playwright-skill"
-    },
-    {
-      "path": "third_party/context-engineering-kit",
-      "repo": "https://github.com/NeoLabHQ/context-engineering-kit",
-      "skillPaths": [
-        "plugins/kaizen/skills/kaizen"
-      ]
+      "repo": "https://github.com/lackeyjb/playwright-skill",
+      "revision": "bb7e920d376022958214e349ef25498a2644e189"
     },
     {
       "path": "third_party/claude-lessons-learned",
-      "repo": "https://github.com/aplaceforallmystuff/claude-lessons-learned"
+      "repo": "https://github.com/aplaceforallmystuff/claude-lessons-learned",
+      "revision": "0fdbe3f88f6fe035607ec973a07bedc370b03c1e"
     }
   ],
   "installers": [
@@ -59,11 +61,8 @@
       "pythonPackage": "gradio",
       "dest": "third_party/gradio-skills/.agents/skills",
       "command": [
-        "gradio",
-        "skills",
-        "add",
-        "--dest",
-        "third_party/gradio-skills/.agents/skills"
+        "python3",
+        "scripts/install-gradio-skills.py"
       ]
     }
   ]

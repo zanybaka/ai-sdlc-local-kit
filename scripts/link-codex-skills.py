@@ -23,6 +23,10 @@ skill is gone. Every other entry (a real folder, a file, a link to anywhere
 else) stays as it is, also when it has the name of one of our skills. A second
 run with nothing new changes nothing.
 
+With --adopt-copy NAME, an explicitly selected real profile-skill directory in
+~/.agents/skills is moved to ~/.agents/skills.bak.<date>/NAME before linking.
+Other local entries and foreign links remain protected.
+
 A copy of one of our skills left by hand in $CODEX_HOME/skills/<name> (the
 older Codex folder) would load next to the link and drift from the source. The
 script moves such a folder to $CODEX_HOME/skills.bak.<date>/<name>, where Codex
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -120,12 +125,33 @@ def plan(
     codex_home: Path,
     skills_dir: Path,
     stamp: str,
+    adopt_copies: set[str] | None = None,
 ) -> list[Action]:
     profile_skills = home / ".claude" / "skills"
     agents_dir = home / ".agents" / "skills"
     owned_roots = (norm(profile_skills), norm(skills_dir))
     names = own_skills(skills_dir, agents_dir)
-    wanted = set(names)
+    targets = {name: name for name in names}
+    # A still-open client's advertised path may predate a rename. Point it at
+    # the current skill, never an obsolete backup. Only profile-owned links move.
+    renames = skills_dir.parent / "scripts" / "legacy-names.txt"
+    if renames.is_file():
+        for line in renames.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"^([\w-]+) -> ([\w-]+) \|", line)
+            if match and match[2] in targets and match[1] not in targets:
+                targets[match[1]] = targets[match[2]]
+    wanted = set(targets)
+    adopt_copies = adopt_copies or set()
+    unknown = adopt_copies - wanted
+    if unknown:
+        raise ValueError(f"not profile skills: {', '.join(sorted(unknown))}")
+    for name in adopt_copies:
+        entry = agents_dir / name
+        if is_link(entry):
+            if not any(under(raw_target(entry), root) for root in owned_roots):
+                raise ValueError(f"refusing to adopt foreign link: {entry}")
+        elif entry.exists() and not (entry.is_dir() and (entry / "SKILL.md").is_file()):
+            raise ValueError(f"not a real skill directory: {entry}")
     actions: list[Action] = []
 
     present: set[str] = set()
@@ -137,17 +163,22 @@ def plan(
             )
             if not owned:
                 if entry.name in wanted:
-                    actions.append(Action("skip-foreign", entry))
+                    if entry.name in adopt_copies:
+                        backup = home / ".agents" / f"skills.bak.{stamp}" / entry.name
+                        actions.append(Action("move-copy", entry, backup))
+                        actions.append(Action("link", entry, profile_skills / targets[entry.name]))
+                    else:
+                        actions.append(Action("skip-foreign", entry))
                 continue
             if entry.name not in wanted:
                 actions.append(Action("remove", entry))
                 continue
-            target = profile_skills / entry.name
+            target = profile_skills / targets[entry.name]
             if raw_target(entry) != norm(target):
                 actions.append(Action("relink", entry, target))
-    for name in names:
+    for name in sorted(wanted):
         if name not in present:
-            actions.append(Action("link", agents_dir / name, profile_skills / name))
+            actions.append(Action("link", agents_dir / name, profile_skills / targets[name]))
 
     codex_skills = codex_home / "skills"
     if codex_skills.is_dir():
@@ -197,6 +228,8 @@ def apply(action: Action) -> None:
         make_link(action.path, action.target)
     elif action.kind == "move-copy":
         assert action.target is not None
+        if action.target.exists() or action.target.is_symlink():
+            raise FileExistsError(f"backup already exists: {action.target}")
         action.target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(action.path), str(action.target))
 
@@ -205,6 +238,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--dry-run", action="store_true", help="print the plan, change nothing"
+    )
+    parser.add_argument(
+        "--adopt-copy", action="append", default=[], metavar="NAME",
+        help="back up a named real local skill copy and link the profile version; repeatable",
     )
     args = parser.parse_args(argv)
 
@@ -225,19 +262,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Codex skills: {agents_dir} already is the skills folder of this clone")
         return 0
 
-    actions = plan(
-        home=home,
-        codex_home=codex_home,
-        skills_dir=skills_dir,
-        stamp=time.strftime("%Y%m%d_%H%M%S"),
-    )
+    try:
+        actions = plan(
+            home=home,
+            codex_home=codex_home,
+            skills_dir=skills_dir,
+            stamp=time.strftime("%Y%m%d_%H%M%S"),
+            adopt_copies=set(args.adopt_copy),
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.adopt_copy:
+        selected = set(args.adopt_copy)
+        actions = [action for action in actions if action.path.name in selected]
     for action in actions:
         line = action.describe()
         print(f"{line} (dry run)" if args.dry_run else line)
         if not args.dry_run:
             apply(action)
-    if not any(a.kind != "skip-foreign" for a in actions):
-        print(f"Codex skills: {agents_dir} is up to date")
+    if any(a.kind == "skip-foreign" for a in actions):
+        print("Codex skills: profile collisions remain; inspect them and use --adopt-copy NAME for a known profile copy")
+    elif not actions:
+        scope = "selected profile skills" if args.adopt_copy else str(agents_dir)
+        print(f"Codex skills: {scope} is up to date")
     return 0
 
 

@@ -1,10 +1,14 @@
 """Policy domain for the ai-task CLI.
 
-TOML policy machinery extracted verbatim from scripts/ai-task.py: policy file
+TOML policy machinery, split out of the former single-file entrypoint: policy file
 reading (read_policy, read_config, load_toml), the bundled default policy
 template (default_policy and the LIMIT_WORDS defaults baked into it), TOML
 rendering (render_policy_toml and friends), and the template-wins merge plus
 drift reporting behind `ai-task policy sync`.
+
+Standalone by design: imports only the stdlib and ai_task._shared. A
+function that drags in run-state or backlog helpers belongs in another
+domain module, not here.
 """
 
 from __future__ import annotations
@@ -12,7 +16,9 @@ from __future__ import annotations
 import ast
 import copy
 import datetime as dt
+import hashlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -68,6 +74,19 @@ AUTH_WORDS = (
 DEFAULT_AUTH_PATTERNS = list(AUTH_WORDS)
 
 
+STORAGE_BUDGET_DEFAULTS: dict[str, int] = {
+    "total_budget_bytes": 10 * 1024 * 1024 * 1024,
+    "runs_budget_bytes": 2 * 1024 * 1024 * 1024,
+    "worktrees_budget_bytes": 4 * 1024 * 1024 * 1024,
+    "cleanup_budget_bytes": 512 * 1024 * 1024,
+    "maintenance_budget_bytes": 1024 * 1024 * 1024,
+    "preserved_budget_bytes": 1024 * 1024 * 1024,
+    "snapshots_budget_bytes": 2 * 1024 * 1024 * 1024,
+    "git_object_store_budget_bytes": 10 * 1024 * 1024 * 1024,
+    "project_outputs_budget_bytes": 1024 * 1024 * 1024,
+}
+
+
 # Operator-facing fix per backend command, used when a backend defines no
 # `auth_fix` in policy. Keyed by the CLI command, not the backend name, so a
 # repo that renames a backend table still gets the right instruction.
@@ -79,6 +98,7 @@ DEFAULT_AUTH_FIX_HINTS = {
     "claude": "run `claude login` on this host, or set ANTHROPIC_API_KEY",
     "codex": "run `codex login` on this host",
     "devin": "run `devin auth login` on this host",
+    "zcode": "run `zcode login` in the managed ai-task seed home and configure its model; see docs/ai-task.md#opt-in-zcode",
 }
 
 
@@ -91,6 +111,10 @@ POLICY_TOP_SECTION_ORDER = (
     "supervision",
     "cooldown",
     "cleanup",
+    "artifacts",
+    "storage",
+    "project_outputs",
+    "run_history",
     "quota",
     "verify",
     "parallel",
@@ -101,23 +125,129 @@ POLICY_TOP_SECTION_ORDER = (
 )
 
 
-# Deliberate project choices that sync keeps even with --force: the host-inference
-# opt-in, the executor mode and its ask rule and the
-# Codex review pass opt-in.
+# Even forced sync preserves explicit project choices, including paths to
+# retain, removal thresholds and warning budgets. Missing fields still merge.
 POLICY_LOCAL_CHOICE_PATHS = frozenset(
     {
+        "backends.zcode.enabled",
         "routing.default_source",
         "executor.default",
+        "executor.confirm",
         "executor.ask_above_tasks",
         "executor.in_session_timeout_seconds",
         "review.codex.enabled",
+        "artifacts.retention_enabled",
+        "artifacts.budget_bytes",
+        "artifacts.budget_files",
+        *(f"storage.{key}" for key in STORAGE_BUDGET_DEFAULTS),
+        "run_history.retention_enabled",
+        "run_history.max_age_days",
+        "run_history.grace_hours",
+        "run_history.keep_last_per_task",
+        "run_history.include_failed",
+        "project_outputs.enabled",
+        "storage.wave_task_bytes",
+        "storage.wave_reserve_bytes",
+        "cleanup.wave_windows",
+        "cleanup.guaranteed_wave_downtime",
+        "cleanup.keep_ignored",
+        "cleanup.maintain_terminal_worktrees",
+        "cleanup.remove_worktree_on_complete",
     }
 )
 
 
+RETENTION_ROLLOUT_VERSION = 1
+RETENTION_ROLLOUT_SECTIONS = ("storage", "project_outputs", "run_history")
+RETENTION_ROLLOUT_GATES = {
+    "artifacts": "retention_enabled",
+    "project_outputs": "enabled",
+    "run_history": "retention_enabled",
+}
+
+
+def retention_rollout_plan(
+    local: dict[str, Any], template: dict[str, Any]
+) -> dict[str, Any]:
+    """Classify legacy gaps and explicit retention choices without repo identity.
+
+    Missing bundled sections/keys are legacy state.  Present values that differ
+    from the bundled policy are deliberate local choices and rollout keeps them.
+    Project output declarations are summarized as one generic path so receipts
+    never copy consumer-specific producer or directory names.
+    """
+
+    legacy_missing: list[str] = []
+    preserved_custom: list[str] = []
+    for section in RETENTION_ROLLOUT_SECTIONS:
+        bundled = template.get(section)
+        current = local.get(section)
+        if not isinstance(bundled, dict):
+            continue
+        if not isinstance(current, dict):
+            legacy_missing.append(section)
+            continue
+        for key, bundled_value in bundled.items():
+            path = f"{section}.{key}"
+            if key not in current:
+                legacy_missing.append(path)
+            elif key == "outputs" and isinstance(current[key], dict):
+                if current[key]:
+                    preserved_custom.append("project_outputs.outputs")
+            elif current[key] != bundled_value:
+                preserved_custom.append(path)
+        for key in current:
+            if key not in bundled:
+                preserved_custom.append(
+                    "project_outputs.outputs"
+                    if section == "project_outputs" and key == "outputs"
+                    else f"{section}.{key}"
+                )
+    return {
+        "version": RETENTION_ROLLOUT_VERSION,
+        "legacy_missing": sorted(set(legacy_missing)),
+        "preserved_custom": sorted(set(preserved_custom)),
+    }
+
+
+def policy_template_for_retention_rollout(
+    template: dict[str, Any],
+    local: dict[str, Any],
+    *,
+    adopt_retention: bool,
+) -> dict[str, Any]:
+    """Return the sync template with legacy retention opt-in kept explicit.
+
+    New policies are rendered from the full bundled template.  For an existing
+    policy, ordinary ``policy sync`` must not silently turn a previously absent
+    retention section or authorization gate on. ``--adopt-retention`` covers
+    only the sections named in the rollout receipt. Separate artifact policy
+    adoption is historical and unavailable in ordinary v2.
+    """
+
+    for section in (*RETENTION_ROLLOUT_SECTIONS, "artifacts", "cleanup"):
+        if section in local and not isinstance(local[section], dict):
+            die(f"[{section}] must be a table, inspect local policy before sync")
+    selected = copy.deepcopy(template)
+    protected = () if adopt_retention else RETENTION_ROLLOUT_SECTIONS
+    for section in (*protected, "artifacts"):
+        current = local.get(section)
+        if not isinstance(current, dict):
+            selected.pop(section, None)
+            continue
+        gate = RETENTION_ROLLOUT_GATES.get(section)
+        if gate and gate not in current:
+            bundled = selected.get(section)
+            if isinstance(bundled, dict):
+                bundled.pop(gate, None)
+    return selected
+
+
 # Sections rendered via render_dict_table (they contain nested sub-tables, e.g.
 # [quota.reservations]); render_simple_section would reject the nested dict.
-POLICY_NESTED_TABLE_SECTIONS = frozenset({"quota", "review", "routing"})
+POLICY_NESTED_TABLE_SECTIONS = frozenset(
+    {"quota", "review", "routing", "project_outputs"}
+)
 
 
 POLICY_APPEND_LIST_KEYS = frozenset(
@@ -435,6 +565,20 @@ POLICY_RETIRED_LIST_DEFAULTS: dict[str, tuple[tuple[str, ...], ...]] = {
             "-c", 'model_reasoning_effort="high"', "-c", "project_doc_max_bytes=262144",
             "--ephemeral",
         ),
+        # Last bundled recipe before the move to GPT-6.2 Sol.
+        (
+            "exec", "--model", "gpt-6.1-sol", "--json", "--color", "never",
+            "--sandbox", "workspace-write", "--ignore-user-config", "--strict-config",
+            "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="high"',
+            "-c", "project_doc_max_bytes=262144", "--ephemeral",
+        ),
+        # Last bundled recipe before the move to GPT-6.3 Astra.
+        (
+            "exec", "--model", "gpt-6.2-sol", "--json", "--color", "never",
+            "--sandbox", "workspace-write", "--ignore-user-config", "--strict-config",
+            "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="high"',
+            "-c", "project_doc_max_bytes=262144", "--ephemeral",
+        ),
     ),
 }
 
@@ -674,17 +818,65 @@ def args_model(args: Any) -> str | None:
     return None
 
 
+def _collapse_model_args(items: list[str], model: str, *, canonical: bool) -> list[str]:
+    """One ``--model`` survives at the first entry's place; the rest is consumed.
+
+    ``canonical`` selects the split ``--model <model>`` form for the survivor;
+    otherwise the recipe's own first flag form is kept. A ``--model`` consumes
+    a following token only when it is not another option, so a dangling
+    ``--model`` never eats ``--permission-mode`` & co — the replacement fills
+    its slot instead.
+    """
+    result: list[str] = []
+    index = 0
+    placed = False
+    while index < len(items):
+        arg = items[index]
+        if arg == "--model" or arg.startswith("--model="):
+            if not placed:
+                if canonical or arg == "--model":
+                    result.extend(["--model", model])
+                else:
+                    result.append(f"--model={model}")
+                placed = True
+            index += 1
+            if (
+                arg == "--model"
+                and index < len(items)
+                and not items[index].startswith("-")
+            ):
+                index += 1
+        else:
+            result.append(arg)
+            index += 1
+    if not placed:
+        result = ["--model", model, *result]
+    return result
+
+
 def args_with_model(args: Any, model: str) -> list[str]:
-    """args with the --model value replaced; --model is prepended when args name none."""
+    """args with the --model value replaced; --model is prepended when args name none.
+
+    Every ``--model``/``--model=`` entry after the first is consumed, so the
+    result names exactly one model; the survivor keeps the recipe's own flag
+    form, and a dangling ``--model`` can never eat the following option.
+    """
     items = [str(arg) for arg in args] if isinstance(args, list) else []
-    for index, arg in enumerate(items):
-        if arg == "--model" and index + 1 < len(items):
-            items[index + 1] = model
-            return items
-        if arg.startswith("--model="):
-            items[index] = f"--model={model}"
-            return items
-    return ["--model", model, *items]
+    return _collapse_model_args(items, model, canonical=False)
+
+
+def args_with_single_model(args: Any, model: str) -> list[str]:
+    """args with every --model collapsed to one canonical ``--model <model>``.
+
+    A per-invocation selection must yield exactly one unambiguous effective
+    model: every ``--model VALUE`` and ``--model=VALUE`` entry — including a
+    dangling ``--model`` with no value — is consumed and a single split
+    ``--model <model>`` takes the position of the first one, or leads the list
+    when the recipe named none, like ``args_with_model``. All unrelated args
+    keep their order.
+    """
+    items = [str(arg) for arg in args] if isinstance(args, list) else []
+    return _collapse_model_args(items, model, canonical=True)
 
 
 def apply_model_overrides(policy: dict[str, Any]) -> dict[str, Any]:
@@ -889,6 +1081,32 @@ def render_backends_section(backends: dict[str, Any]) -> list[str]:
     return lines
 
 
+def render_closure_section(closure: dict[str, Any]) -> list[str]:
+    """``[closure]`` scalars plus its ``[[closure.guards]]`` table array."""
+    lines = ["[closure]", ""]
+    guards = closure.get("guards")
+    for key, value in closure.items():
+        if key == "guards":
+            continue
+        if isinstance(value, dict):
+            die(f"unexpected nested dict in [closure].{key}")
+        if isinstance(value, list):
+            lines.append(f"{key} = {format_toml_array(value)}")
+        else:
+            lines.append(f"{key} = {format_toml_scalar(value)}")
+    lines.append("")
+    for guard in guards or []:
+        if not isinstance(guard, dict):
+            die("[closure].guards entries must be tables")
+        lines.append("[[closure.guards]]")
+        for key, value in guard.items():
+            if isinstance(value, (dict, list)):
+                die(f"unexpected nested value in [[closure.guards]].{key}")
+            lines.append(f"{key} = {format_toml_scalar(value)}")
+        lines.append("")
+    return lines
+
+
 def render_policy_toml(data: dict[str, Any]) -> str:
     lines = ["# ai-task backend and orchestration policy", ""]
     ordered = list(POLICY_TOP_SECTION_ORDER) + [
@@ -904,6 +1122,8 @@ def render_policy_toml(data: dict[str, Any]) -> str:
             lines.extend(render_verify_section(payload))
         elif section == "backends":
             lines.extend(render_backends_section(payload))
+        elif section == "closure" and isinstance(payload, dict):
+            lines.extend(render_closure_section(payload))
         elif section in POLICY_NESTED_TABLE_SECTIONS and isinstance(payload, dict):
             lines.extend(render_dict_table(section, payload))
         elif isinstance(payload, dict):
@@ -921,7 +1141,7 @@ def merge_policy_nodes(
     force: bool = False,
 ) -> tuple[Any, list[str]]:
     if path in POLICY_LOCAL_CHOICE_PATHS and local is not None:
-        return local, []
+        return copy.deepcopy(local), []
     if isinstance(template, dict) and isinstance(local, dict):
         return merge_policy_dicts(template, local, path=path, force=force)
     if isinstance(template, dict):
@@ -1279,6 +1499,16 @@ def default_policy(*, default_verify_profile: str = "none") -> str:
     limit_patterns = _policy_limit_patterns_toml()
     auth_patterns = _policy_auth_patterns_toml()
     claude_extra_args = format_toml_array(CLAUDE_HEADLESS_PERMISSION_ARGS)
+    python_quick_lint = json.dumps(
+        "ruff check ."
+        if os.name == "nt"
+        else (
+            "if [ -f scripts/lint.sh ]; then bash scripts/lint.sh; "
+            "elif command -v ruff >/dev/null 2>&1; then ruff check .; "
+            "else echo 'verify: ruff not found; install ruff or add scripts/lint.sh "
+            "with a pinned ruff runner' >&2; exit 127; fi"
+        )
+    )
     return f"""# ai-task backend and orchestration policy
 
 [batch]
@@ -1295,7 +1525,7 @@ order = ["P0", "P1", "P2", "P3"]
 # valid scenario id (wave_full, wave_monolithic, wave_monolithic_sequential,
 # single_next, isolated_worktree_batch), `scenario check` passes without a fresh
 # delivery_scenario:* decision — teamlead announces the default and proceeds
-# instead of running the full picker. Empty = unset (picker required). A fresh
+# instead of running the full picker. Empty = conservative routine wave_full. A fresh
 # explicit delivery_scenario:* decision always wins over the default.
 default = ""
 # Days before a delivery_scenario:* decision is considered stale (CLI
@@ -1307,10 +1537,12 @@ stale_days = 7
 # worker processes (claude -p, codex exec). "in_session" runs every task in a fresh
 # subagent of the teamlead's own session through the claude_subagent or
 # codex_subagent backend, so delivery does not depend on the headless CLI token.
-# Before a batch of more than one wave or more than ask_above_tasks tasks the
-# teamlead asks which mode to use, offering `default` as the recommended answer,
-# unless the request names the mode. `ai-task executor` applies this rule.
+# Current request > standing project default > built-in headless. A temporary
+# --named override never changes this setting. Batch size never prompts.
 default = "headless"
+# Explicit opt-in to asking on an otherwise resolved mode (all batch sizes).
+confirm = false
+# Legacy diagnostic threshold, retained for JSON/policy compatibility only.
 ask_above_tasks = 3
 # An in-session run that no `worker-done` reports within this many seconds is
 # reaped to needs_recovery (0 = never).
@@ -1373,21 +1605,65 @@ probe_enabled = true
 probe_timeout_seconds = 90
 
 [cleanup]
-# Remove a run's worktree (and its merged branch) when `complete` succeeds.
-# Once a run is complete its work is merged, so the worktree is
-# disposable and the safe moment to prune is known without asking the operator
-# to judge anything. Guarded exactly like `cleanup --remove-worktrees`: a dirty
-# working tree or a branch with commits ahead is KEPT and reported, never
-# force-removed. Set false to keep every worktree for post-hoc inspection and
-# sweep them yourself; `complete --remove-worktree` still removes one on demand.
+# V2 checks terminal worktrees at the wave window. Both cleanup settings
+# must allow release. Holds and preservation checks still apply.
+# Neither `complete --remove-worktree` nor `--force` overrides this policy.
 remove_worktree_on_complete = true
+# Standing bounded cleanup preserves terminal results before releasing checkout.
+# Existing false completion choices disable this too; sync preserves both knobs.
+maintain_terminal_worktrees = true
+# Required paths, relative to each checkout. Use to keep otherwise skipped cache output.
+keep_ignored = []
+# Opt in by naming the Verify profile that owns the frozen pnpm installation
+# into node_modules. Only a generation published by successful preparation is eligible.
+# worktree_cache_prepare_profile = "node-quick"
+
+[artifacts]
+# Automatically declared, reproducible scratch expires 24h after terminal use.
+# Final evidence and unique recovery data remain; false keeps all artifacts.
+retention_enabled = true
+# Zero disables the corresponding informational warning, not delivery.
+budget_bytes = 0
+budget_files = 0
+
+[storage]
+# Soft warnings only. Storage audit reports bounded lower bounds and never deletes data.
+# Ordinary sync keeps explicit zero budgets. Inspect with `ai-task storage audit`
+# and review any budget changes in the project policy.
+total_budget_bytes = {STORAGE_BUDGET_DEFAULTS["total_budget_bytes"]}
+runs_budget_bytes = {STORAGE_BUDGET_DEFAULTS["runs_budget_bytes"]}
+worktrees_budget_bytes = {STORAGE_BUDGET_DEFAULTS["worktrees_budget_bytes"]}
+cleanup_budget_bytes = {STORAGE_BUDGET_DEFAULTS["cleanup_budget_bytes"]}
+maintenance_budget_bytes = {STORAGE_BUDGET_DEFAULTS["maintenance_budget_bytes"]}
+preserved_budget_bytes = {STORAGE_BUDGET_DEFAULTS["preserved_budget_bytes"]}
+snapshots_budget_bytes = {STORAGE_BUDGET_DEFAULTS["snapshots_budget_bytes"]}
+git_object_store_budget_bytes = {STORAGE_BUDGET_DEFAULTS["git_object_store_budget_bytes"]}
+project_outputs_budget_bytes = {STORAGE_BUDGET_DEFAULTS["project_outputs_budget_bytes"]}
+
+[project_outputs]
+# Project-root ignored output is removable only after its producer publishes a
+# generation under an explicitly configured output. Empty outputs mean no
+# project files are owned. Consumer-specific [project_outputs.outputs.<name>]
+# tables declare producer, root and bounded generation retention.
+enabled = true
+
+[run_history]
+# A project policy is standing authorization for bounded removal of superseded
+# terminal run directories. The newest accepted result per task, active/review,
+# pins and recovery ownership stay protected. Existing policies without this
+# table remain legacy-disabled until policy adoption/rollout.
+retention_enabled = true
+max_age_days = 7
+grace_hours = 24
+keep_last_per_task = 1
+include_failed = false
 
 [quota]
 # Best-effort Claude subscription quota supervision. Reads quota
 # snapshots (five_hour / seven_day windows) to reserve a small budget for control
-# turns and plan recovery. If no quota source is configured/fresh, this is inert:
-# limit-pattern detection and [cooldown] keep working and status reports quota as
-# unavailable. Quota supervision is runtime routing, not a second agent brain.
+# turns and plan recovery. Without fresh quota data there is no reservation.
+# Limit detection and cooldowns still apply. A waited Claude run may derive
+# a reset time from the limit message even without a snapshot.
 enabled = true
 # Headroom (percent of the window) never spent by routine dispatch — the stop line
 # is at used == (100 - reserve_percentage).
@@ -1409,8 +1685,8 @@ resume_max_attempts = 3
 # past the cap auto-resume stops (budget closed) and the run stays waiting_quota
 # for the operator. 0 disables the cap.
 resume_max_wait_seconds = 691200
-# A snapshot older than this is treated as stale (source unavailable) so routing
-# falls back to limit-pattern/cooldown behavior. 0 disables the freshness gate.
+# Older snapshots cannot support reservations. Limit messages can still supply
+# reset times for waited Claude runs. 0 disables the freshness gate.
 max_snapshot_age_seconds = 900
 # Headless refresh complements the interactive statusLine source: dispatch checks
 # freshness and, when stale/missing, tries configured live-source commands before
@@ -1440,7 +1716,7 @@ calibration_min_samples = 100
 # cannot drive the reserved budget toward zero and overbook the window.
 calibration_floor_percentage = 3
 # Snapshot file written by the statusLine helper, relative to the repo root (under
-# the gitignored .ai-task/). Absolute paths are honored as-is. See docs/ai-task.md.
+# .ai-task/). Absolute paths work too. Check Git exclusions for the chosen path.
 snapshot_path = ".ai-task/quota-snapshot.json"
 # Telemetry JSONL appended per Claude run. Relative paths resolve
 # under the repo root (per-repo isolation, the default); an absolute path (~
@@ -1469,19 +1745,33 @@ unknown_percentage = 5
 # if a wrapper is unavoidable, start the inner command with `set -o pipefail;`.
 # verify flags nested `bash -c`/`sh -c`/`zsh -c` wrappers that contain a pipe:
 # nested_shell_pipe = "warn" prints a warning; "fail" refuses to run the profile.
+#
+# worker-check command diagnostics: a check wrapped as
+# `sh -c '<check> | tail'` returns the shortener's exit code, so a failing
+# check records as success. "off" (default) preserves arbitrary commands;
+# "warn" prints a warning and "fail" refuses known unsafe wrappers.
+# Use the packet wrapper with --tail <N> after a fresh check ID. Keep --repo
+# pointing at the primary checkout and retain any --workspace-receipt flag.
+# On a shell without pipefail save the status: `cmd > log 2>&1; s=$?; tail -n N log; exit $s`.
 enabled = true
 default_profile = "{profile}"
 require_before_review = true
 allow_skip = false
 nested_shell_pipe = "warn"
+worker_check_pipe = "off"
 
+# Expensive checks run fresh by default. For a closed input set, see the
+# [verify.profiles.<name>.reuse] example in docs/ai-task-verify.md. Opt-in
+# runner_digest_argv measures live inputs where a pinned runner digest is unavailable.
+# For recipe receipts, declare bounded non-secret modes in
+# [verify.profiles.<name>.receipt_inputs.environment]. See docs/ai-task-verify.md.
 [verify.profiles.python-full]
 description = "Python: lint + tests"
 commands = ["ruff check .", "pytest -q"]
 
 [verify.profiles.python-quick]
-description = "Python: lint only"
-commands = ["ruff check ."]
+description = "Python: project lint script, otherwise installed ruff"
+commands = [{python_quick_lint}]
 
 [verify.profiles.node-full]
 description = "Node/TS: lint + tests (adjust scripts to your package.json)"
@@ -1545,11 +1835,34 @@ commands = ["ruff check .", "pytest -q"]
 
 [verify.profiles.quick]
 description = "Alias of python-quick"
-commands = ["ruff check ."]
+commands = [{python_quick_lint}]
 
 [verify.profiles.none]
-description = "No commands (explicit opt-out; verify passes with empty report)"
+description = "No verification commands. No receipt for managed v2 approval."
 commands = []
+
+# Opt-in worker-check contract: uncomment to declare which local
+# checks a worker is expected to run for an addressed task. The packet then
+# carries the declaration, and each `worker-check` record is annotated with the
+# class the argv matches. A command matching no declared shape stays
+# "unclassified" — it is never reported as a declared check. Task checks and
+# the separately required group/full checkpoint keep their authority; an
+# authorized broad check (the project names it) remains possible.
+# selection and preparation are free text for the packet; the *_broad/addressed
+# lists are argv prefixes (command starts with the shape). Selection syntax,
+# paths and numeric limits stay project-owned.
+#[worker_check]
+#selection = "task-scoped pytest files named in the task plan"
+#preparation = "use .venv/bin/python inside the run worktree"
+#addressed = [[".venv/bin/python", "-m", "pytest", "tests/test_foo.py"]]
+#allowed_broad = [[".venv/bin/python", "-m", "pytest", "tests", "-q"]]
+#known_broad = [[".venv/bin/python", "-m", "pytest"], ["pytest"]]
+# "warn" (default) annotates the record and warns; "refuse" exits before a
+# broad command outside the authorized boundary runs.
+#on_unauthorized_broad = "warn"
+# Optional exact argv for a detached workspace worker-check --package-scratch.
+# The checked-in producer writes one regular archive to AI_TASK_PACKAGE_SCRATCH.
+#package_argv = ["sh", "scripts/package-check.sh"]
 
 [parallel]
 # Inter-task parallelism (ai-task parallel-plan). Intra-task: vendor subagents in packet.
@@ -1572,13 +1885,13 @@ auto_log_anomalies = true
 
 [scope_guard]
 # Out-of-scope backlog edit guard. `run` snapshots the task files
-# below at launch (run dir scope-pre/); finalize diffs them against the run
+# below at launch. Finalization compares them with the run
 # working tree and records every edit outside the run's OWN task block (foreign
 # task blocks edited/removed, new tasks or sections appended, preamble changes)
-# as out_of_scope_edits on the run — surfaced by status --json and plain-status
-# operator alerts. mode = "warn" only reports; mode = "require_ack" additionally
-# blocks `verdict approve` / `complete` until the operator reverts the edits or
-# logs an acknowledgment decision row:
+# as out_of_scope_edits. Use ai-task status --json --current-attempt for both edit lists.
+# mode = "warn" only reports. mode = "require_ack" additionally
+# blocks `verdict approve` / `complete` on a run with out-of-scope edits.
+# Use a fresh attempt for corrections. To keep reviewed changes, record the reason:
 #   ai-task decision log --phase verdict --choice scope_ack \
 #     --task-ids <TASK-ID> --run-ids <run-id> --reason "why the edits stay"
 # Launch also hashes the sensitive control files (.gitmodules,
@@ -1600,7 +1913,7 @@ task_report_dir = "tasks"
 task_report_pattern = "{{task_id}}.md"
 
 [routing]
-# Backlog Agent: (auto|claude|cursor|codex|devin|human) — see docs/ai-task.md. Optional agent_map in TOML.
+# Backlog Agent: (auto|claude|cursor|codex|devin|zcode|human). Optional agent_map in TOML.
 # Agent: auto uses host inference after explicit choices. No silent model switching: a limited or quota-blocked
 # run waits (waiting_quota) or reports instead of moving the task to another vendor.
 # Fallback is opt-in — set limit_fallback_order = ["cursor_auto"] to re-enable it.
@@ -1656,6 +1969,7 @@ CLAUDE_CODE_DISABLE_1M_CONTEXT = "1"
 [backends.cursor_codex]
 enabled = true
 command = "cursor-agent"
+workspace_arg = "--workspace"
 # Pin Codex 5.3 high (latest Codex generation in cursor-agent --list-models; no 5.4+ yet).
 args = ["--model", "gpt-5.3-codex-high", "--print", "--trust", "--yolo"]
 stdin_prompt = false
@@ -1669,6 +1983,7 @@ auth_fix = "run `cursor-agent login` (or `agent login`) on this host, or set CUR
 [backends.cursor_auto]
 enabled = true
 command = "cursor-agent"
+workspace_arg = "--workspace"
 args = ["--model", "auto", "--print", "--trust", "--yolo"]
 stdin_prompt = false
 prompt_arg = ""
@@ -1694,7 +2009,7 @@ quota_pool = "none"
 # project_doc_max_bytes: Codex loads AGENTS.override.md instead of AGENTS.md and
 # cuts project instructions at 32768 bytes by default; 262144 fits the largest
 # canon plus override with room to grow (docs/ai-task.md, Native Codex CLI).
-args = ["exec", "--model", "gpt-6.1-sol", "--json", "--color", "never", "--sandbox", "workspace-write", "--ignore-user-config", "--strict-config", "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="high"', "-c", "project_doc_max_bytes=262144", "--ephemeral"]
+args = ["exec", "--model", "gpt-6.3-astra", "--json", "--color", "never", "--sandbox", "workspace-write", "--ignore-user-config", "--strict-config", "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="high"', "-c", "project_doc_max_bytes=262144", "--ephemeral"]
 stdin_prompt = true
 prompt_arg = ""
 # The hooks of $CODEX_HOME/hooks.json need the trust saved in the
@@ -1767,6 +2082,33 @@ limit_patterns = {limit_patterns}
 auth_patterns = {auth_patterns}
 auth_fix = "run `devin auth login` on this host"
 
+[backends.zcode]
+# Explicit selection only: Agent: zcode, --backend zcode or pin zcode.
+# Supported CLI baseline: 0.17.1 (ZCode app v3.18.2; version/help/doctor verified).
+# yolo removes permission prompts; it provides NO filesystem/process sandbox.
+enabled = true
+command = "zcode"
+quota_pool = "none"
+args = ["--mode", "yolo", "--json", "--no-color", "--disallowed-tools", "AskUserQuestion EnterPlanMode ExitPlanMode"]
+workspace_arg = "--cwd"
+prompt_arg = "--prompt"
+stdin_prompt = false
+isolated_zcode_home = true
+limit_unavailable = true
+limit_requires_error = true
+json_response_key = "response"
+reasoning = "provider-default"
+workload = "opt-in"
+# Bare 429 also occurs inside successful JSON trace ids and token counts.
+# "limit exhausted" is the provider business-error signature recorded from CLI
+# 0.17.1: the weekly/monthly envelope below carries it, and no
+# default pattern matched it. Substring limits stay gated on a nonzero exit at
+# every call site, so successful output that merely quotes the phrase never
+# arms a cooldown.
+limit_patterns = {format_toml_array([*(p for p in DEFAULT_LIMIT_PATTERNS if p != "429"), "http 429", "http error 429", "status=429", "rate_limit_exceeded", "insufficient_quota", "insufficient balance", "insufficient credits", "limit exhausted"])}
+auth_patterns = {format_toml_array([*DEFAULT_AUTH_PATTERNS, "zcode login", "token expired", "token has expired", "login expired", "system credential storage is unavailable", "unable to decrypt credential", "select a model before sending a message", "project_token_login_failed", "project_token_login_required"])}
+auth_fix = "run `zcode login` in the managed ai-task seed home and configure its model; see docs/ai-task.md#opt-in-zcode"
+
 [analytics]
 # Recurrence / sibling-rate signal in `decision analytics`, factual reports,
 # and the `ai-task report` dashboard. Counts delivered (- [x]) backlog tasks
@@ -1776,14 +2118,14 @@ auth_fix = "run `devin auth login` on this host"
 recurrence_warn_rate = 0.5
 recurrence_markers = ["sibling of", "regression of", "root cause of", "re-drift"]
 # recurrence_backlog = "BACKLOG.md"  # source backlog path, relative to repo root
-# Rotated backlog archives (sdlc-backlog-rotate skill) merged by AUDIT readers only
-# (recurrence + `ai-task report`); delivery readers (plan/backlog-order/dor)
-# stay active-only. Active BACKLOG.md wins on id collision.
+# Reports merge archived cards and rotated indexes. Active cards win on ID collisions.
+# Delivery uses both archive formats for dependencies and only schedules active work.
+# This glob selects rotated indexes for analytics.
 # archive_glob = "backlog/archive/BACKLOG-*.md"
 
 [slo]
 # Delivery health SLO gates — violations surface in `decision analytics` output.
-# Thresholds are fractions (0.0–1.0) or integer counts; 0 disables a gate.
+# Thresholds are fractions (0.0–1.0) or counts. Zero alerts on any positive value.
 # max_rework_rate = 0.5
 # max_implicit_retry_rate = 0.5
 # max_runs_without_verdict = 5
@@ -1796,7 +2138,7 @@ def cleanup_config(policy: dict[str, Any]) -> dict[str, Any]:
 
 
 def remove_worktree_on_complete(policy: dict[str, Any]) -> bool:
-    """Does a successful `complete` prune the run's worktree?
+    """Read the completion preference. V2 applies additional wave-window safeguards.
 
     Defaults to True for policies written before the knob existed, so the
     behaviour is on everywhere and the opt-out is an explicit local `false`
@@ -1864,13 +2206,43 @@ def quota_pool_errors(policy: dict[str, Any]) -> list[str]:
     return errors
 
 
-def read_policy(root: Path, policy_name: str | None = None) -> dict[str, Any]:
+VERIFY_POLICY_RECEIPT_LIMIT = 4 * 1024 * 1024
+
+
+def _read_policy(
+    root: Path, policy_name: str | None, *, capture_identity: bool,
+) -> tuple[dict[str, Any], tuple[str, str] | None]:
     config = read_config(root)
     selected = policy_name or str(config.get("default_policy", "default"))
-    policy = load_toml(app_path(root) / "policies" / f"{selected}.toml")
+    path = app_path(root) / "policies" / f"{selected}.toml"
+    identity = None
+    if capture_identity and path.exists():
+        # Parse and hash the same bytes. Reopening the file to compute a digest
+        # could identify a different policy than the one the caller executes.
+        data = path.read_bytes()
+        policy = loads_policy_toml(data.decode("utf-8"))
+        if len(data) <= VERIFY_POLICY_RECEIPT_LIMIT:
+            identity = (selected, hashlib.sha256(data).hexdigest())
+    else:
+        policy = load_toml(path)
+    return _validate_policy(root, selected, policy), identity
+
+
+def _validate_policy(root: Path | None, selected: str, policy: dict[str, Any]) -> dict[str, Any]:
     if not policy:
         die(f"policy not found: {selected}")
     errors = quota_pool_errors(policy) + model_override_errors(policy)
+    cleanup, storage = policy.get("cleanup", {}), policy.get("storage", {})
+    if not isinstance(cleanup, dict) or type(cleanup.get("wave_windows", False)) is not bool:
+        errors.append("cleanup.wave_windows must be a boolean")
+    if isinstance(cleanup, dict) and type(cleanup.get("guaranteed_wave_downtime", False)) is not bool:
+        errors.append("cleanup.guaranteed_wave_downtime must be a boolean")
+    if not isinstance(storage, dict):
+        errors.append("storage must be a table")
+    else:
+        for key, minimum in (("wave_task_bytes", 1), ("wave_reserve_bytes", 0)):
+            if key in storage and (type(storage[key]) is not int or storage[key] < minimum):
+                errors.append(f"storage.{key} must be an integer >= {minimum}")
     if policy.get("routing", {}).get("default_source", "policy") not in ("host", "policy"):
         errors.append('[routing] default_source must be "host" or "policy"')
     codex = policy.get("backends", {}).get("codex", {})
@@ -1883,3 +2255,35 @@ def read_policy(root: Path, policy_name: str | None = None) -> dict[str, Any]:
         die(f"policy {selected}: " + "\n  ".join(errors))
     policy = apply_claude_sandbox_stacks(apply_model_overrides(policy), root)
     return apply_codex_sandbox_stacks(policy, root)
+
+
+def read_policy(root: Path, policy_name: str | None = None) -> dict[str, Any]:
+    policy, _ = _read_policy(root, policy_name, capture_identity=False)
+    if policy_name and policy_name != read_config(root).get("default_policy", "default"):
+        # A dispatch override may tighten project limits, never bypass them.
+        default, _ = _read_policy(root, None, capture_identity=False)
+        if default.get("cleanup", {}).get("wave_windows"):
+            policy.setdefault("cleanup", {})["wave_windows"] = True
+        for key in ("wave_task_bytes", "wave_reserve_bytes"):
+            if key in default.get("storage", {}):
+                storage = policy.setdefault("storage", {})
+                storage[key] = max(storage.get(key, 0), default["storage"][key])
+    return policy
+
+
+def wave_windows_enabled(root: Path, policy: dict[str, Any]) -> bool:
+    """Check the project switch even for callers with a previously loaded policy."""
+    if policy.get("cleanup", {}).get("wave_windows", False) is not False:
+        return True
+    config_path = app_path(root) / "config.toml"
+    if not config_path.exists():
+        return False
+    name = read_config(root).get("default_policy", "default")
+    default = load_toml(app_path(root) / "policies" / f"{name}.toml")
+    return not default or default.get("cleanup", {}).get("wave_windows", False) is not False
+
+
+def read_verify_policy(
+    root: Path, policy_name: str | None,
+) -> tuple[dict[str, Any], tuple[str, str] | None]:
+    return _read_policy(root, policy_name, capture_identity=True)

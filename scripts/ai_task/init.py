@@ -2,10 +2,14 @@
 
 `ai-task init` scaffolding: the default config template, repo stack
 detection, the bootstrap doc/script manifests vendored into a target repo's
-gitignored `.ai-task/`, the ai-sdlc-local-kit profile-root anchor, and the statusline
+`.ai-task/`, the ai-sdlc-local-kit profile-root anchor, and the statusline
 helper paths derived from it. The `init` command shell itself stays in the
 entrypoint, as do the statusline CHECK helpers that consult the patched
 ``quota_status``/``statusline_settings_command`` entrypoint globals.
+
+Fresh init excludes the runtime locally in foreign Git repositories.
+Owners of projects marked own configure their Git exclusions separately.
+Git ignores leave tracked files in the index.
 """
 
 from __future__ import annotations
@@ -14,8 +18,9 @@ import fnmatch
 import json
 import os
 import re
-import shutil
+import stat
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -23,16 +28,17 @@ from pathlib import Path, PurePath
 import tomllib
 
 from ai_task._shared import APP_DIR
-from ai_task.index_guard import guard_applies, write_guard
+from ai_task.index_guard import GUARD_REL, guard_applies, write_guard
+from ai_task.local_storage import read_local_regular_file
+from ai_task.project_mode import LifecycleError
 from ai_task.state import STATE_SCHEMA
 
 # Minimal delivery docs copied into a target repo on `ai-task init` when missing.
 # The manifest entries are SOURCE paths relative to the ai-sdlc-local-kit profile checkout
 # (the directory holding scripts/ai-task.py); the DESTINATION is the same relative
-# path under the target repo's gitignored `.ai-task/`, e.g. source
+# path under the target repo's `.ai-task/`, e.g. source
 # `docs/ai-task-backlog-contract.md` -> dest `<repo>/.ai-task/docs/ai-task-backlog-contract.md`.
-# They are operator tooling, not tracked content, so they live under `.ai-task/`
-# (gitignored) and are reproduced by `ai-task init`. Profile-only docs (full
+# Keep the bootstrap copies local. Profile-only docs (full
 # docs/ai-task.md, teamlead playbooks, ~/.claude/skills) are intentionally NOT
 # bootstrapped — see docs/ai-task.md.
 BOOTSTRAP_DOCS: tuple[str, ...] = (
@@ -41,16 +47,14 @@ BOOTSTRAP_DOCS: tuple[str, ...] = (
 )
 # Profile-owned helper scripts vendored into a target repo on `ai-task init`.
 # As with docs, the manifest holds SOURCE paths relative to the profile checkout
-# and the DESTINATION is under the target repo's gitignored `.ai-task/`:
-# source `scripts/backlog-id-registry.py` -> dest
+# and the destination is under the target repo's `.ai-task/`.
+# For example, source `scripts/backlog-id-registry.py` -> dest
 # `<repo>/.ai-task/scripts/backlog-id-registry.py`. Delivery skills invoke these
 # from the vendored `.ai-task/scripts/<name>` path (and fall back to the profile
 # source when running inside ai-sdlc-local-kit itself). Scripts are profile tooling, not
-# operator data: each is created when missing and refreshed to the profile
-# version when it differs, so an old repo picks up new/updated tools on re-init.
+# operator data. Public v2 init installs helpers only for a fresh runtime.
 # `.ai-task` operator state/data (state.json, decisions.jsonl, …) is never
-# touched. Scripts that accept `--repo` (e.g. check-delivery-artifacts.py,
-# worktree-preflight.py) run from the profile and are intentionally NOT vendored
+# touched. Other tools such as check-delivery-artifacts.py and worktree-preflight.py run from the profile and are intentionally NOT vendored
 # — see docs/ai-task.md.
 QUOTA_STATUSLINE_HELPER = "scripts/ai-task-quota-statusline.py"
 QUOTA_STATUSLINE_DISPATCHER = "scripts/ai-task-quota-statusline-dispatch.py"
@@ -62,7 +66,7 @@ QUOTA_STATUSLINE_DISPATCHER = "scripts/ai-task-quota-statusline-dispatch.py"
 # missing `__init__.py` and registers a synthetic parent package anchored on
 # the vendored directory, so the copies resolve from the consuming repo with
 # no ai-sdlc-local-kit path anywhere. Same create-or-refresh flow as every entry.
-# `index_guard.py` joins the subset in it generates the repo's
+# `index_guard.py` joins the subset: it generates the repo's
 # TRACKED CI guard by bundling the other three, and it must run from the
 # consumer's own vendored copies so the guard matches the tool that repo runs.
 BACKLOG_STORE_CLI = "scripts/backlog-store.py"
@@ -83,6 +87,56 @@ BOOTSTRAP_SCRIPTS: tuple[str, ...] = (
 # Infra stacks never pick the language verify profile (docker-build etc. are
 # opt-in profiles, not defaults) and never count as "mixed stacks".
 INFRA_STACKS = {"docker", "terraform"}
+
+
+def lint_runtime_advisories(root: Path) -> list[str]:
+    """Read-only ESLint adoption hints; never evaluate project JavaScript.
+
+    Config text cannot prove effective global ignores (imports, spreads and
+    scoped objects all matter). Even a literal matching pattern stays unknown.
+    """
+    fix = (
+        "Git ignores do not control ESLint discovery. For flat config, add a "
+        'separate global object { ignores: ["**/.ai-task/**"] } to the exported '
+        "config array, with no files, rules or other keys on that object. For "
+        "legacy config, use ignorePatterns with the same pattern. Check with "
+        "your installed linter; custom configuration is unchanged."
+    )
+    try:
+        candidates = [root, *sorted(
+            p for p in root.iterdir()
+            if p.is_dir() and not p.is_symlink()
+            and not p.name.startswith(".") and p.name != "node_modules"
+            and (p / "package.json").is_file()
+        )]
+    except OSError:
+        return [f"ESLint runtime exclusion unknown (configuration scan unavailable): {fix}"]
+    notices: list[str] = []
+    for directory in candidates:
+        try:
+            configs = sorted(directory.glob("eslint.config.*"))
+            legacy = sorted(directory.glob(".eslintrc*"))
+        except OSError:
+            label = directory.relative_to(root)
+            notices.append(f"ESLint runtime exclusion unknown ({label}: scan unavailable): {fix}")
+            continue
+        locations = configs or legacy
+        if not locations:
+            manifest = directory / "package.json"
+            try:
+                package = json.loads(read_local_regular_file(manifest, 1024 * 1024))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                label = manifest.relative_to(root)
+                notices.append(f"ESLint runtime exclusion unknown ({label}: scan unavailable): {fix}")
+                continue
+            if not re.search(r"\beslint\b", json.dumps(package)):
+                continue
+            locations = [manifest]
+        label = ", ".join(str(p.relative_to(root)) for p in locations)
+        notices.append(f"ESLint runtime exclusion unknown ({label}): {fix}")
+    return notices
 
 
 def default_config(root: Path, *, enable_worktrees: bool = False) -> str:
@@ -204,7 +258,7 @@ def default_verify_profile_for_repo(root: Path) -> tuple[str, str]:
 
 
 def profile_root() -> Path:
-    """Root of the ai-sdlc-local-kit profile checkout (where scripts/ai-task.py lives).
+    """Root of the ai-sdlc-local-kit profile checkout (the folder that holds scripts/ai_task/).
     """
     return Path(__file__).resolve().parents[2]
 
@@ -213,7 +267,7 @@ def bootstrap_dest(root: Path, rel: str) -> Path:
     """Destination of a vendored bootstrap file in the target repo.
 
     The manifest holds a SOURCE path relative to the profile checkout; the
-    destination is the same relative path under the repo's gitignored
+    destination is the same relative path under the repo's
     `.ai-task/`, e.g. ``docs/ai-task-verify.md`` ->
     ``<repo>/.ai-task/docs/ai-task-verify.md``.
     """
@@ -233,8 +287,7 @@ def missing_bootstrap_docs(root: Path) -> list[str]:
     """Bootstrap docs whose source exists in the profile but is absent in the repo.
 
     Paths are reported relative to the repo root at the vendored destination
-, so a "re-run init" hint points where the
-    file should land.
+    (under `.ai-task/`), so a diagnostic can identify missing files.
     """
     return [
         f"{APP_DIR}/{rel}"
@@ -243,6 +296,61 @@ def missing_bootstrap_docs(root: Path) -> list[str]:
         )
         if src.is_file() and not dest.exists()
     ]
+
+
+def _check_destination(root: Path, dest: Path) -> os.stat_result | None:
+    if not dest.is_relative_to(root) or ".." in dest.relative_to(root).parts:
+        raise LifecycleError("init destination outside coordinator")
+    for parent in reversed(dest.relative_to(root).parents):
+        try:
+            info = (root / parent).lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            raise LifecycleError("unsafe parent of init destination")
+    try:
+        info = dest.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise LifecycleError("init destination must be a regular file with one link")
+    return info
+
+
+def preflight_init(root: Path, files: Sequence[Path], *, foreign: bool) -> None:
+    """Check all destinations before creating even a directory or Git exclusion."""
+    destinations = [*files, *(dest for _, dest in bootstrap_doc_targets(root)),
+                    *(dest for _, dest in bootstrap_script_targets(root))]
+    if root.resolve() != profile_root() and guard_applies(root):
+        destinations.append(root / GUARD_REL)
+    if foreign and (exclude := git_exclude_path(root)) is not None:
+        destinations.append(exclude)
+    for dest in destinations:
+        _check_destination(root, dest)
+
+
+def _write_init_file(root: Path, dest: Path, data: bytes, *, mode: int | None = None) -> None:
+    """Never open an existing destination for truncation, even after preflight."""
+    previous = _check_destination(root, dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        mode = stat.S_IMODE(previous.st_mode) if previous else 0o600
+    fd, temporary = tempfile.mkstemp(dir=dest.parent, prefix=".ai-task-init-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode & 0o777)
+        current = _check_destination(root, dest)
+        if current != previous:
+            raise LifecycleError("init destination changed during refresh")
+        if previous is None:
+            os.link(temporary, dest)
+        else:
+            os.replace(temporary, dest)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def copy_bootstrap_docs(root: Path) -> list[Path]:
@@ -256,8 +364,7 @@ def copy_bootstrap_docs(root: Path) -> list[Path]:
     for src, dest in bootstrap_doc_targets(root):
         if dest.exists() or not src.is_file():
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+        _write_init_file(root, dest, src.read_bytes())
         created.append(dest)
     return created
 
@@ -272,7 +379,7 @@ def missing_bootstrap_scripts(root: Path) -> list[str]:
     """Bootstrap scripts whose source exists in the profile but is absent here.
 
     Paths are reported relative to the repo root at the vendored destination
-. The source (`scripts/<name>`) and the
+    (under `.ai-task/`). The source (`scripts/<name>`) and the
     destination (`.ai-task/scripts/<name>`) are now always distinct paths, so the
     self-copy guard below never triggers in the profile; it is retained only as a
     defensive identity check.
@@ -290,9 +397,8 @@ def copy_bootstrap_scripts(root: Path) -> list[tuple[Path, str]]:
     """Vendor profile-owned helper scripts into the repo.
 
     A script is profile tooling, not operator data: it is created when missing
-    and refreshed to the profile version when the bytes differ, so a stale or
-    absent copy in an old repo is brought current on re-init. The destination is
-    the repo's gitignored `.ai-task/scripts/<name>`; the script's
+    and replaced when bytes differ. Existing v2 init skips this function. The destination is
+    the repo's `.ai-task/scripts/<name>`. The script's
     own DATA outputs (BACKLOG.md, backlog/archive/, backlog/id-registry.toml)
     stay in tracked locations regardless of where the tool lives. Operator data
     under `.ai-task/` (state.json, decisions.jsonl, …) is never touched here.
@@ -300,7 +406,7 @@ def copy_bootstrap_scripts(root: Path) -> list[tuple[Path, str]]:
     The identity case (src and dest resolve to the same file) is skipped as a
     defensive guard; since the destination now lives under `.ai-task/`, src and
     dest are always distinct, so running init inside ai-sdlc-local-kit vendors the script
-    into ai-sdlc-local-kit's own gitignored `.ai-task/` rather than self-copying.
+    into a separate directory under `.ai-task/`.
     """
     changed: list[tuple[Path, str]] = []
     for src, dest in bootstrap_script_targets(root):
@@ -312,8 +418,7 @@ def copy_bootstrap_scripts(root: Path) -> list[tuple[Path, str]]:
             action = "updated"
         else:
             action = "created"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        _write_init_file(root, dest, src.read_bytes(), mode=src.stat().st_mode)
         changed.append((dest, action))
     return changed
 
@@ -321,12 +426,9 @@ def copy_bootstrap_scripts(root: Path) -> list[tuple[Path, str]]:
 def refresh_tracked_index_guard(root: Path) -> tuple[Path, str] | None:
     """Create or refresh the repo's TRACKED backlog index guard.
 
-    The deliberate exception to "bootstrap files are gitignored": everything
-    else vendored here is operator tooling that only Claude Code delivery
-    skills run, but the index guard exists FOR the repo's CI, which checks out
-    only tracked files. So this one lands at `scripts/backlog-index-guard.py`
-    in the repo proper, is committed, and is regenerated (never hand-edited)
-    from the store modules - see `ai_task.index_guard`.
+    Commit `scripts/backlog-index-guard.py` so CI can check a clean checkout
+    without local tools. Regenerate it from the store modules with the same
+    kit version. See `ai_task.index_guard`.
 
     Returns (destination, created|updated|unchanged), or None for a repo the
     guard does not apply to: one that has not migrated to the file-per-task
@@ -335,19 +437,14 @@ def refresh_tracked_index_guard(root: Path) -> tuple[Path, str] | None:
     """
     if root.resolve() == profile_root() or not guard_applies(root):
         return None
-    return write_guard(root)
+    return write_guard(root, publish=lambda dest, data: _write_init_file(root, dest, data, mode=0o644))
 
 
 def legacy_bootstrap_copies(root: Path) -> list[str]:
-    """Earlier versions vendored bootstrap docs/scripts straight into the target
-    repo's tracked `docs/` and `scripts/` trees. They now live under gitignored
-    `.ai-task/`. This reports any leftover tracked copies so init can suggest the
-    operator delete them; init never deletes files in a target repo itself.
+    """List files at the former bootstrap paths under docs/ and scripts/.
 
-    The ai-sdlc-local-kit profile's OWN source files live at exactly these relative paths
-    (they are the bootstrap source of truth), so any legacy path that resolves to
-    the profile source is excluded — running init on the profile must never flag
-    its own tracked sources for deletion.
+    Exclude paths resolving to the kit source. A match says nothing about
+    Git tracking, origin or whether the project still needs that file.
     """
     source_root = profile_root()
     found: list[str] = []
@@ -567,7 +664,7 @@ def record_ownership(root: Path, override: str) -> None:
         lines[at:at] = [_OWNERSHIP_COMMENT, f'{OWNERSHIP_CONFIG_KEY} = "own"']
     updated = "\n".join(lines) + "\n"
     if updated != text:
-        path.write_text(updated, encoding="utf-8")
+        _write_init_file(root, path, updated.encode())
 
 
 def git_exclude_path(root: Path) -> Path | None:
@@ -587,11 +684,8 @@ def ensure_app_dir_excluded(root: Path) -> str:
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
     if any(line.strip() in _EXCLUDE_EQUIVALENTS for line in existing.splitlines()):
         return "present"
-    path.parent.mkdir(parents=True, exist_ok=True)
     prefix = "" if not existing or existing.endswith("\n") else "\n"
-    path.write_text(
-        f"{existing}{prefix}{_EXCLUDE_COMMENT}\n{EXCLUDE_LINE}\n", encoding="utf-8"
-    )
+    _write_init_file(root, path, f"{existing}{prefix}{_EXCLUDE_COMMENT}\n{EXCLUDE_LINE}\n".encode())
     return "added"
 
 

@@ -20,12 +20,8 @@ on it.
 Why a new module rather than runs.py or quota.py: these clusters call into
 runs, quota, decisions AND notify. `decisions` already imports `runs`, and
 finalize calls both `maybe_auto_log_anomaly` and `notify_run_outcome`, so
-hosting them in either sibling closes an import cycle. This module sits above
-all of them and nothing in the package imports it - only the entrypoint (and,
-after the cli.py slice, `cli`).
-
-Imports: `_shared`, `backlog`, `decisions`, `notify`, `packets`, `policy`,
-`quota`, `review`, `runs`, `scheduling`, `state`, `verify`.
+hosting them in either sibling closes an import cycle. The CLI and
+session handlers use this layer to coordinate those operations.
 """
 
 from __future__ import annotations
@@ -35,8 +31,11 @@ import json
 import os
 import subprocess
 import sys
+import time
+import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ai_task._shared import (
     APP_DIR,
@@ -45,16 +44,30 @@ from ai_task._shared import (
     pid_alive,
 )
 from ai_task.backlog import Task, archived_done_ids, parse_backlog, risk_gates
+from ai_task.claude_attempt import (
+    CLAUDE_ATTEMPT_BINDING,
+    CLAUDE_ATTEMPT_STATUS_LIMIT,
+    bind_claude_process,
+    claude_attempt_status,
+    prepare_claude_attempt,
+)
 from ai_task.claude_settings import claude_settings_launch_block
 from ai_task.decisions import (
     POLICY_DRIFT_CHOICE,
     SCOPE_ACK_CHOICE,
     _policy_drift_already_logged,
+    delivery_health,
     maybe_auto_log_anomaly,
     operator_identity,
     scope_ack_logged,
 )
+from ai_task.delivery_timing import (
+    checkpoint_for_run,
+    wave_checkpoint_delivery_stage,
+    wave_checkpoint_views,
+)
 from ai_task.notify import _notify_suppress_implement_for_root, notify_run_outcome
+from ai_task.project_mode import require_workflow_writer
 from ai_task.quota import (
     QUOTA_TELEMETRY_DIFFSTAT_MAX_CHARS,
     _apply_resume_margin,
@@ -89,7 +102,6 @@ from ai_task.runs import (
     ORPHAN_PIDLESS_GRACE_SECONDS,
     POLICY_BASELINE_FILE,
     SCOPE_GUARD_MAX_EDITS,
-    SCOPE_SNAPSHOT_DIR,
     SENSITIVE_EDITS_CHOICE,
     TEAMLEAD_MARKERS,
     WORKER_OUTCOMES,
@@ -115,6 +127,7 @@ from ai_task.runs import (
     default_backend_order,
     detect_auth_failure,
     detect_limit,
+    detect_provider_error,
     in_session_timeout_seconds,
     is_git_repository,
     is_in_session_backend,
@@ -122,10 +135,13 @@ from ai_task.runs import (
     mark_backend_credential_dead,
     policy_baseline_hashes,
     primary_backend_names,
+    provider_error_note,
     quota_resume_attempts_used,
     read_detached_exit_status,
     read_policy_baseline,
     read_run_logs,
+    read_run_stderr,
+    recognized_quota,
     resolve_run_cwd,
     run_age_seconds,
     run_attempt_capturing_pid,
@@ -137,6 +153,7 @@ from ai_task.runs import (
     set_backend_cooldown,
     supervision_config,
     wait_subprocess_with_supervision,
+    worker_activity_view,
     write_policy_baseline,
 )
 from ai_task.scheduling import (
@@ -144,8 +161,18 @@ from ai_task.scheduling import (
     dependency_cycles,
     eligible_tasks,
     prune_stale_leases,
+    wave_active,
+    wave_capacity,
+    worker_ownership_hold,
 )
-from ai_task.state import repo_root, save_state
+from ai_task.state import load_state, repo_root, save_state
+from ai_task.usage import capture_worker_usage
+from ai_task.zcode import (
+    capture_json_response,
+    cleanup_zcode_home,
+    zcode_run_env,
+    zcode_setup_problem,
+)
 
 
 def acquire_task_lease(
@@ -337,6 +364,7 @@ def choose_backend_order(
     *,
     confirm_risk: bool = False,
     for_run: bool = True,
+    no_provider_probes: bool = False,
 ) -> list[str]:
     routing = policy.get("routing", {})
     backends = policy.get("backends", {})
@@ -376,7 +404,8 @@ def choose_backend_order(
         else:
             base, _ = default_backend_order(task, policy)
 
-    refresh_cooldowns(root, state, policy)
+    if not no_provider_probes:
+        refresh_cooldowns(root, state, policy)
     cooldowns = state.get("backend_cooldowns", {})
     # A pinned wave never substitutes another vendor: a cooled-down
     # or credential-dead pin means wait/fail, not fallback.
@@ -444,6 +473,8 @@ def build_routing_info(
     policy: dict[str, Any],
     state: dict[str, Any],
     root: Path,
+    *,
+    no_provider_probes: bool = False,
 ) -> dict[str, Any]:
     routing = policy.get("routing", {})
     backends = policy.get("backends", {})
@@ -460,10 +491,12 @@ def build_routing_info(
     # Status routing preview is a read path: never hard-fail on an owner-only
     # (Agent: human) task — for_run=False yields an empty backend order.
     available_backends = choose_backend_order(
-        task, policy, "auto", state, root, confirm_risk=False, for_run=False
+        task, policy, "auto", state, root, confirm_risk=False, for_run=False,
+        no_provider_probes=no_provider_probes,
     )
     available_with_confirm = choose_backend_order(
-        task, policy, "auto", state, root, confirm_risk=True, for_run=False
+        task, policy, "auto", state, root, confirm_risk=True, for_run=False,
+        no_provider_probes=no_provider_probes,
     )
     fallback_candidates = (
         []
@@ -559,10 +592,12 @@ def routing_task_for_status(
     return eligible[0] if eligible else None
 
 
-def backend_env(backend: dict[str, Any], root: Path | None = None) -> dict[str, str]:
+def backend_env(
+    backend: dict[str, Any], root: Path | None = None, *, run_dir: Path | None = None
+) -> dict[str, str]:
     env = os.environ.copy()
     command = Path(str(backend.get("command", ""))).name
-    if command in {"claude", "codex"}:
+    if command in {"claude", "codex", "zcode"}:
         # Independent workers must not inherit another session's identity or
         # Claude's nested-session guard. The selected executor remains explicit.
         for marker in (*TEAMLEAD_MARKERS, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"):
@@ -580,8 +615,8 @@ def backend_env(backend: dict[str, Any], root: Path | None = None) -> dict[str, 
     # so the inherited session marker must not leak into it.
     if str(backend.get("command", "")) == "devin":
         env.pop("ACP_BACKEND", None)
-    # Level B: when the operator opted to receive ONLY ai-task's
-    # finalize outcome ping (`[notify] implement_ping = false`), tell the headless
+    # When the operator opted to receive ONLY the finalize outcome ping that ai-task
+    # sends itself (`[notify] implement_ping = false`), tell the headless
     # child's Stop hook to stand down so the run is not double-pinged. Default
     # keeps the per-task implement-done ping — best-effort, never blocks launch.
     # Key the decision off the RUN's repo (passed in) — NOT Path.cwd(), which
@@ -594,6 +629,10 @@ def backend_env(backend: dict[str, Any], root: Path | None = None) -> dict[str, 
             env.setdefault("AI_TASK_SUPPRESS_STOP_PING", "1")
     except Exception:  # noqa: S110 - an unreadable target policy leaves the ping at its default.
         pass
+    if backend.get("isolated_zcode_home"):
+        if run_dir is None:
+            raise ValueError("isolated_zcode_home requires a run directory")
+        return zcode_run_env(env, backend, run_dir)
     return env
 
 
@@ -652,37 +691,62 @@ def check_policy_baseline(
     return drift
 
 
-def _apply_sensitive_guard_at_finalize(
+class _FinalizeFinding(NamedTuple):
+    choice: str
+    signals: dict[str, Any]
+    reason: str
+
+
+def _publish_finalize_findings(
     root: Path,
-    policy: dict[str, Any],
+    policy: dict[str, Any] | None,
     state: dict[str, Any] | None,
+    run: dict[str, Any],
+    findings: list[_FinalizeFinding],
+    *,
+    quota_generation: str | None = None,
+) -> None:
+    if not policy:
+        return
+    task_id = str(run.get("task_id") or "")
+    for finding in findings:
+        signals = dict(finding.signals)
+        if quota_generation is not None:
+            signals["quota_resume_generation"] = quota_generation
+        try:
+            maybe_auto_log_anomaly(
+                root, policy,
+                phase="delivery", choice=finding.choice,
+                task_ids=[task_id] if task_id else [],
+                run_ids=[str(run["id"])] if run.get("id") else [],
+                state=state, signals=signals, reason=finding.reason,
+            )
+        except Exception:  # pragma: no cover  # noqa: S110 - audit is best effort at finalize
+            pass
+
+
+def _observe_sensitive_guard_at_finalize(
     run: dict[str, Any],
     guard: dict[str, Any],
     run_cwd: Path,
     task_id: str,
-) -> None:
+) -> _FinalizeFinding | None:
     """Flag agent-authored edits to sensitive control files.
 
     Sets run["sensitive_file_edits"] ([] when clean) by re-hashing the watched
-    files against the launch manifest, and auto-logs a `sensitive_file_edits`
-    decision row when edits are found. Informational in both modes — does not
+    files against the launch manifest, and prepares a `sensitive_file_edits`
+    finding when edits are found. Informational in both modes — does not
     gate merge-back.
     """
     pre_hashes = guard.get("sensitive")
     if not isinstance(pre_hashes, dict):
-        return  # launched before the sensitive watch existed
+        return None  # launched before the sensitive watch existed
     edits = sensitive_file_edits_between(pre_hashes, sensitive_file_hashes(run_cwd))
     run["sensitive_file_edits"] = edits
     if not edits:
-        return
-    maybe_auto_log_anomaly(
-        root,
-        policy,
-        phase="delivery",
+        return None
+    return _FinalizeFinding(
         choice=SENSITIVE_EDITS_CHOICE,
-        task_ids=[task_id] if task_id else [],
-        run_ids=[str(run.get("id"))] if run.get("id") else [],
-        state=state,
         signals={
             "count": len(edits),
             "files": [str(edit["path"]) for edit in edits],
@@ -717,41 +781,71 @@ def enforce_main_tree_clean_at_finalize(
     executed in a worktree; non-worktree runs return early, so single-tree
     workflows are never affected.
     """
-    rel = str(run.get("worktree_path", "") or "")
-    if not rel:
+    finding = _observe_main_tree_leak(root, run)
+    if finding is None:
         return
-    if not is_git_repository(root):
-        return
-    baseline = set(run.get("main_tree_pre_dirty") or [])
-    leaked = sorted(main_tree_tracked_dirty(root) - baseline)
-    if not leaked:
-        return
-    run["main_tree_leak"] = leaked
-    task_id = str(run.get("task_id", "") or "")
-    if policy:
-        try:
-            maybe_auto_log_anomaly(
-                root,
-                policy,
-                phase="delivery",
-                choice="main_tree_leak",
-                task_ids=[task_id] if task_id else [],
-                run_ids=[str(run.get("id"))] if run.get("id") else [],
-                state=state,
-                signals={"files": leaked, "count": len(leaked)},
-                reason="worktree-isolated run left tracked edits on the MAIN checkout",
-            )
-        except Exception:  # pragma: no cover  # noqa: S110 - anomaly logging must not break finalize
-            pass
+    _publish_finalize_findings(root, policy, state, run, [finding])
     if fatal:
         if state is not None:
             save_state(root, state)
-        die(
-            f"main-checkout leak: run {run.get('id')} is worktree-isolated ({rel}) "
-            f"but left {len(leaked)} tracked file(s) modified on the MAIN working "
-            f"tree: {', '.join(leaked)}. Revert them on main and re-run in the "
-            "worktree."
-        )
+        _refuse_main_tree_leak(run, run["main_tree_leak"])
+
+
+def _observe_main_tree_leak(root: Path, run: dict[str, Any]) -> _FinalizeFinding | None:
+    if not run.get("worktree_path") or not is_git_repository(root):
+        return None
+    baseline = set(run.get("main_tree_pre_dirty") or [])
+    leaked = sorted(main_tree_tracked_dirty(root) - baseline)
+    if not leaked:
+        return None
+    run["main_tree_leak"] = leaked
+    return _FinalizeFinding(
+        "main_tree_leak", {"files": leaked, "count": len(leaked)},
+        "worktree-isolated run left tracked edits on the MAIN checkout",
+    )
+
+
+def _refuse_main_tree_leak(run: dict[str, Any], leaked: list[str]) -> None:
+    die(
+        f"main-checkout leak: run {run.get('id')} is worktree-isolated ({run.get('worktree_path')}) "
+        f"but left {len(leaked)} tracked file(s) modified on the MAIN working "
+        f"tree: {', '.join(leaked)}. Revert them on main and re-run in the "
+        "worktree."
+    )
+
+
+def _invocation_capture_target(run: dict[str, Any]) -> dict[str, Any] | None:
+    """The current invocation's usage-capture target, or None when captured.
+
+    normal, stopped, error and orphan finalization collect the
+    SAME current invocation. An entry in run["attempts"] is history, not
+    proof the in-flight invocation was captured: when the identity published
+    before the child launched names a newer invocation than the last
+    recorded attempt, that invocation is booked here from the published
+    fields so a normal finalize and a dead-owner recovery read the same
+    attempt ordinal, and a second pass sees the observation already present.
+    """
+    attempts = run.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return None if run.get("usage_observation") else run
+    current = attempts[-1]
+    if isinstance(run.get("stdout"), str) and (
+        current.get("stdout") != run.get("stdout")
+        or current.get("backend") != run.get("backend")
+    ):
+        current = {
+            "backend": run.get("backend"),
+            "command": run.get("command"),
+            "stdout": run.get("stdout"),
+            "stderr": run.get("stderr"),
+            "started_at": run.get("worker_started_at") or run.get("started_at"),
+            "finished_at": run.get("worker_finished_at") or run.get("finished_at"),
+            "exit_code": run.get("exit_code"),
+        }
+        attempts.append(current)
+    if current.get("usage_observation"):
+        return None
+    return current
 
 
 def apply_scope_guard_at_finalize(
@@ -767,31 +861,60 @@ def apply_scope_guard_at_finalize(
     sensitive control-file hashes. Best-effort: any failure
     leaves the run record untouched and never blocks finalize.
     """
+    # Backend scratch is finalized even when the optional scope guard is off.
+    # bind the owned native session identity BEFORE the usage capture,
+    # so a missing-final attempt can attribute its native database evidence.
+    from ai_task.sessions import capture_provider_session
+    backend = (policy or {}).get("backends", {}).get(str(run.get("backend", "")), {})
+    capture_provider_session(root, run, backend, preserve_bound=bool(run.get("native_resume_attempt")))
+    target = _invocation_capture_target(run)
+    if target is not None:
+        capture_worker_usage(root, run, backend, None if target is run else target)
+    cleanup_zcode_home(root, run)
+    findings = _observe_scope_guard_at_finalize(root, policy, run)
+    _publish_finalize_findings(root, policy, state, run, findings)
+
+
+def _observe_scope_guard_at_finalize(
+    root: Path, policy: dict[str, Any] | None, run: dict[str, Any],
+) -> list[_FinalizeFinding]:
+    """Read workspace evidence into the pending run and prepare audit data."""
     if not policy or not scope_guard_enabled(policy):
-        return
+        return []
     guard = run.get("scope_guard")
     if not isinstance(guard, dict):
-        return  # launched before the guard existed, or a dry run
+        return []  # launched before the guard existed, or a dry run
+    findings: list[_FinalizeFinding] = []
     try:
         run_cwd = resolve_run_cwd(root, run)
         task_id = str(run.get("task_id", "") or "")
-        _apply_sensitive_guard_at_finalize(
-            root, policy, state, run, guard, run_cwd, task_id
-        )
+        sensitive = _observe_sensitive_guard_at_finalize(run, guard, run_cwd, task_id)
+        if sensitive is not None:
+            findings.append(sensitive)
         files = [str(item) for item in guard.get("files", []) if str(item).strip()]
         if not files:
             run["out_of_scope_edits"] = []
-            return
-        pre_dir = root / str(run.get("run_dir", "")) / SCOPE_SNAPSHOT_DIR
+            return findings
+        manifest_relative = guard.get("snapshot_manifest")
+        pre_dir = root / str(run.get("run_dir", "")) / str(
+            guard.get("snapshot_dir", "scope-pre")
+        )
         edits: list[dict[str, Any]] = []
         for rel in files:
             pre_path = pre_dir / rel
             post_path = run_cwd / rel
-            pre_text = (
-                pre_path.read_text(encoding="utf-8", errors="replace")
-                if pre_path.is_file()
-                else ""
-            )
+            if isinstance(manifest_relative, str):
+                from ai_task.run_snapshots import read_run_snapshot_file
+
+                pre_text = read_run_snapshot_file(
+                    root, manifest_relative, rel
+                ).decode("utf-8", errors="replace")
+            else:
+                pre_text = (
+                    pre_path.read_text(encoding="utf-8", errors="replace")
+                    if pre_path.is_file()
+                    else ""
+                )
             if pre_text and not post_path.is_file():
                 edits.append(
                     {
@@ -821,25 +944,22 @@ def apply_scope_guard_at_finalize(
             )
         run["out_of_scope_edits"] = edits
         if not edits:
-            return
+            return findings
         files_hit = sorted({str(e.get("path")) for e in edits if e.get("path")})
         kinds = sorted({str(e.get("kind")) for e in edits})
-        maybe_auto_log_anomaly(
-            root,
-            policy,
-            phase="delivery",
-            choice="out_of_scope_edits",
-            task_ids=[task_id] if task_id else [],
-            run_ids=[str(run.get("id"))] if run.get("id") else [],
-            state=state,
-            signals={"count": total, "files": files_hit, "kinds": kinds},
-            reason=(
-                f"run finalize found {total} backlog edit(s) outside "
-                f"{task_id or 'the task'}'s own task block"
-            ),
+        findings.append(
+            _FinalizeFinding(
+                choice="out_of_scope_edits",
+                signals={"count": total, "files": files_hit, "kinds": kinds},
+                reason=(
+                    f"run finalize found {total} backlog edit(s) outside "
+                    f"{task_id or 'the task'}'s own task block"
+                ),
+            )
         )
     except Exception:  # pragma: no cover - guard must never break finalize
-        return
+        return findings
+    return findings
 
 
 def enforce_scope_guard_ack(
@@ -866,7 +986,7 @@ def enforce_scope_guard_ack(
         f"{action} blocked: run {run_id} carries {len(edits)} out-of-scope backlog "
         f"edit(s) outside {task_id or 'the task'}'s own task block and "
         '[scope_guard] mode = "require_ack". Inspect out_of_scope_edits in '
-        "`ai-task status --json`, then revert the edits or acknowledge them: "
+        "`ai-task status --json --current-attempt`. Rework unintended changes in a fresh attempt. To keep reviewed edits, acknowledge them with "
         f"ai-task decision log --phase verdict --choice {SCOPE_ACK_CHOICE} "
         f"--task-ids {task_id or '<TASK-ID>'} --run-ids {run_id} "
         '--reason "<why the edits stay>"'
@@ -879,6 +999,8 @@ def reap_orphaned_run(
     run: dict[str, Any],
     note: str,
     policy: dict[str, Any] | None = None,
+    *,
+    no_provider_probes: bool = False,
 ) -> None:
     """Mark a run whose backend/supervisor is gone as recoverable.
 
@@ -887,17 +1009,17 @@ def reap_orphaned_run(
     summary of any uncommitted changes left behind in the run's working tree.
     """
     run["status"] = "needs_recovery"
+    run.pop(CLAUDE_ATTEMPT_BINDING, None)
     run["finished_at"] = now()
     run["exit_code"] = "unknown"
     run["status_note"] = note
     # Detached runs finalize through this reaper (their exit is only observed
     # here), so the scope guard evaluates the backlog diff now.
     apply_scope_guard_at_finalize(root, policy, state, run)
-    # Main-checkout leak guard, record-only here: the reaper runs
-    # inside the shared refresh_runs sweep that almost every status/wait-runs call
-    # triggers, so a die() would brick the CLI; and long detached runs invite
-    # concurrent operator edits to main that would false-positive. Recording the
-    # leak + auto-logged anomaly still surfaces it loudly in status.
+    # Active reconciliation such as wait-runs can reach the reaper here.
+    # Record possible main-checkout edits without blocking supervision.
+    # Independent operator edits can also appear during long runs.
+    # Read-only v2 status can show the result without reaping workers.
     enforce_main_tree_clean_at_finalize(root, state, policy, run, fatal=False)
     try:
         run["uncommitted_changes"] = collect_git_diff_summary(
@@ -907,19 +1029,25 @@ def reap_orphaned_run(
         run["uncommitted_changes"] = "(unavailable)"
     # Quota telemetry: the reaper is the only point at which a detached
     # run's completion is observed, so it takes the "after" quota snapshot now and
-    # finalizes the run's cost sample. The launch (line) wrote a partial sample with
+    # finalizes the run's cost sample. The launch wrote a partial sample with
     # pre-quota only; this writes the authoritative completion sample carrying pre
     # (stored on the record at launch) + post (taken now), so a detached wave yields
     # high-confidence deltas without foreground mode. Degrades honestly: if no fresh
     # quota source exists at finalize, the completion sample stays partial with the
     # reason (record_quota_telemetry never fabricates a snapshot).
-    record_detached_finalize_telemetry(root, policy, run, exit_status="needs_recovery")
-    release_task_lease(state, str(run.get("task_id", "")))
+    record_detached_finalize_telemetry(
+        root, policy, run, exit_status="needs_recovery",
+        no_provider_probes=no_provider_probes,
+    )
+    task_id = str(run.get("task_id", ""))
+    if state.get("leases", {}).get(task_id, {}).get("run_id") == run.get("id"):
+        release_task_lease(state, task_id)
     release_quota_reservation(state, str(run.get("id", "")))
     # Terminal-without-verdict: a reaped run never reaches `verdict`,
     # so this is its only outcome ping. notify_run_outcome dedupes via
     # run_record["outcome_notified"]; the reaper's caller persists `state`.
-    notify_run_outcome(root, state, run)
+    if not no_provider_probes:
+        notify_run_outcome(root, state, run)
 
 
 def refresh_quota_source_at_finalize(root: Path, policy: dict[str, Any]) -> str:
@@ -949,6 +1077,7 @@ def record_detached_finalize_telemetry(
     run: dict[str, Any],
     *,
     exit_status: str,
+    no_provider_probes: bool = False,
 ) -> bool:
     """Write a detached run's completion telemetry sample at finalize.
 
@@ -969,7 +1098,8 @@ def record_detached_finalize_telemetry(
         # detached launch we can finalize into a high-confidence delta. Skip rather
         # than emit a useless post-only sample.
         return False
-    refresh_quota_source_at_finalize(root, policy)
+    if not no_provider_probes:
+        refresh_quota_source_at_finalize(root, policy)
     task = Task(
         id=str(run.get("task_id", "")),
         title=str(run.get("task_title", "")),
@@ -1035,6 +1165,8 @@ def apply_worker_report(
     invalid report is recorded and warned about, and the run keeps its exit-code
     status: the work in the worktree may still be good.
     """
+    if backend_config.get("json_response_key"):
+        capture_json_response(root, run, str(backend_config["json_response_key"]))
     if not backend_config.get("output_schema_arg") or not run.get("final_message"):
         return
     final_path = root / str(run["final_message"])
@@ -1058,7 +1190,13 @@ def apply_worker_report(
         run["status"] = "failed"
         run["status_note"] = f"worker reported failure{detail}"
     elif report["outcome"] == "limited":
-        if detect_limit(read_run_logs(run, root), backend_config):
+        # Corroborate a reported limit against the CURRENT attempt's own logs:
+        # a prior attempt's limit text in attempts[] history
+        # must not back the report and arm a cooldown the current attempt
+        # never hit. Both callers point the top-level streams at the current
+        # attempt before this runs.
+        current_logs = {key: run.get(key) for key in ("stdout", "stderr")}
+        if detect_limit(read_run_logs(current_logs, root), backend_config):
             if policy is not None:
                 set_backend_cooldown(
                     state, backend_name, policy, "usage limit reported by worker",
@@ -1086,6 +1224,7 @@ def finalize_detached_run(
     *,
     note: str | None = None,
     limited: bool | None = None,
+    no_provider_probes: bool = False,
 ) -> None:
     """Finalize a detached run from its exit-status sidecar.
 
@@ -1109,21 +1248,48 @@ def finalize_detached_run(
     """
     backend_name = str(run.get("backend", "") or "")
     backend_config = (policy or {}).get("backends", {}).get(backend_name, {})
+    run.pop(CLAUDE_ATTEMPT_BINDING, None)
     credential_dead = False
     log_text = ""
+    stderr_text = ""
+    classification_text = ""
+    provider_error = None
     if limited is None:
         limited = False
         if exit_code != 0 and backend_name:
-            log_text = read_run_logs(run, root)
-            credential_dead = detect_auth_failure(log_text, backend_config)
-            limited = detect_limit(log_text, backend_config)
+            # The top-level streams are the current attempt's own logs — for a
+            # native continuation by construction, and for any other run
+            # because launch, waited fallback and quota resume all point them
+            # at the live attempt. attempts[] and the
+            # run-directory glob are history: classification of THIS terminal
+            # attempt must not read them, or an ended limit refreshes a
+            # cooldown over healthy current work.
+            log_run = {key: run.get(key) for key in ("stdout", "stderr")}
+            log_text = read_run_logs(log_run, root)
+            stderr_text = read_run_stderr(log_run, root)
+            # A recognized provider envelope on stderr is the authoritative
+            # terminal report: quota and auth patterns then count only when
+            # stderr carries them too — ordinary worker stdout must not invent
+            # a cooldown or credential-dead routing.
+            provider_error = detect_provider_error(stderr_text, backend_config)
+            classification_text = stderr_text if provider_error else log_text
+            credential_dead = detect_auth_failure(classification_text, backend_config)
+            if recognized_quota(provider_error):
+                limited = not credential_dead
+            else:
+                limited = detect_limit(classification_text, backend_config)
     if limited and policy is not None:
+        reason = ("provider limit confirmed by host" if run.get("in_session")
+                  else "limit detected at detached completion")
         set_backend_cooldown(
-            state, backend_name, policy, "limit detected at detached completion",
+            state, backend_name, policy, reason,
             str(run.get("id", "")), from_active_attempt=True,
         )
+    # The provider-error diagnosis belongs to THIS terminal attempt: a
+    # re-finalized or continued run must not carry a stale one forward.
+    run.pop("provider_error", None)
     if credential_dead:
-        reason = auth_failure_reason(backend_name, backend_config, log_text)
+        reason = auth_failure_reason(backend_name, backend_config, classification_text)
         mark_backend_credential_dead(
             state, backend_name, backend_config, reason, str(run.get("id", ""))
         )
@@ -1139,42 +1305,164 @@ def finalize_detached_run(
             "in-session worker hit a usage limit; backend cooldown active. Wait for "
             "the window or explicitly choose another executor. No task failure consumed."
         )
-    elif limited and Path(str(backend_config.get("command", ""))).name == "codex":
+    elif limited and (
+        recognized_quota(provider_error)
+        or backend_config.get("limit_unavailable")
+        or Path(str(backend_config.get("command", ""))).name == "codex"
+    ):
         run["status"] = "quota_blocked"
-        run["status_note"] = (
-            "Codex usage limit; backend cooldown active. Wait for Codex availability "
+        limit_note = (
+            f"{'Codex' if backend_name == 'codex' else backend_name} usage limit; backend cooldown active. Wait for backend availability "
             "or explicitly choose another backend. No task failure consumed."
         )
+        if provider_error and provider_error.get("kind") == "quota_exhausted":
+            # keep the provider's own quota evidence beside the
+            # cooldown — original code, message and request id, plus the
+            # reported reset with its timezone (UNKNOWN when the provider
+            # reports none). The cooldown itself stays this backend's own
+            # authority: a weekly or monthly window is never read as an hourly
+            # reset, and no quota is cleared or retried automatically. Empty
+            # final stdout proves nothing: edits made before the quota stop
+            # stay in the run's candidate and worktree.
+            run["provider_error"] = {
+                **provider_error,
+                "exit_code": exit_code,
+                "stderr": run.get("stderr"),
+            }
+            limit_note += (
+                f" Provider code {provider_error.get('code')}: "
+                f"{provider_error.get('message')}."
+            )
+            if provider_error.get("reset"):
+                limit_note += (
+                    f" Provider-reported reset {provider_error['reset']} "
+                    f"(timezone {provider_error.get('reset_timezone', 'UNKNOWN')}); "
+                    "the backend cooldown follows its own authority."
+                )
+        run["status_note"] = note or limit_note
     else:
         run["status"] = "needs_review" if exit_code == 0 else "failed"
+        # Provider terminal error envelope: same bounded evidence
+        # as the waited path — real exit code preserved and candidate work may
+        # exist, so nothing claims "no edits". Credential-dead and limited
+        # branches above keep precedence; retryable never auto-retries.
+        if provider_error:
+            run["provider_error"] = {
+                **provider_error,
+                "exit_code": exit_code,
+                "stderr": run.get("stderr"),
+            }
         run["status_note"] = note or (
-            f"detached run exited {exit_code}; finalized from exit-status sidecar"
+            provider_error_note(backend_name, provider_error, exit_code)
+            if provider_error
+            else f"detached run exited {exit_code}; finalized from exit-status sidecar"
         )
         if exit_code == 0 and not run.get("in_session"):
             apply_worker_report(root, state, run, backend_name, backend_config, policy)
     if exit_code == 0 and backend_name:
         # A clean attempt proves the credentials work again.
         clear_backend_credentials(state, backend_name)
-    run["finished_at"] = now()
+    receipt = now()
+    if not run.get("in_session"):
+        result_at = run.get("worker_finished_at") or receipt
+        run["worker_result_at"] = result_at
+        run["worker_receipt_at"] = receipt
+        events = run.setdefault("delivery_events", {})
+        events.setdefault(
+            "worker:result",
+            {
+                "kind": "worker",
+                "event_id": "result",
+                "action": "result",
+                "at": result_at,
+                "sha": None,
+            },
+        )
+        events.setdefault(
+            "handoff:status-observation",
+            {
+                "kind": "handoff",
+                "event_id": "status-observation",
+                "action": "observed",
+                "at": receipt,
+                "sha": None,
+            },
+        )
+    run["finished_at"] = receipt
     run["exit_code"] = exit_code
+    # a detached attempt that ended without a final JSON still binds
+    # its owned session identity before the usage capture, so the run-owned
+    # native database's partial evidence imports with exact attribution.
+    backend_config = (policy or {}).get("backends", {}).get(str(run.get("backend", "")), {})
+    if str(run.get("backend", "")):
+        from ai_task.sessions import capture_provider_session
+
+        capture_provider_session(
+            root, run, backend_config,
+            preserve_bound=bool(run.get("native_resume_attempt")),
+        )
+        if not run.get("usage_observation"):
+            capture_worker_usage(root, run, backend_config)
     apply_scope_guard_at_finalize(root, policy, state, run)
     enforce_main_tree_clean_at_finalize(root, state, policy, run, fatal=False)
     try:
         run["uncommitted_changes"] = collect_git_diff_summary(resolve_run_cwd(root, run))
     except OSError:
         run["uncommitted_changes"] = "(unavailable)"
-    record_detached_finalize_telemetry(root, policy, run, exit_status=run["status"])
-    release_task_lease(state, str(run.get("task_id", "")))
+    record_detached_finalize_telemetry(
+        root, policy, run, exit_status=run["status"],
+        no_provider_probes=no_provider_probes,
+    )
+    task_id = str(run.get("task_id", ""))
+    if state.get("leases", {}).get(task_id, {}).get("run_id") == run.get("id"):
+        release_task_lease(state, task_id)
     release_quota_reservation(state, str(run.get("id", "")))
-    notify_run_outcome(root, state, run)
+    if not no_provider_probes:
+        notify_run_outcome(root, state, run)
 
 
 def refresh_runs(
-    root: Path, state: dict[str, Any], policy: dict[str, Any] | None = None
+    root: Path, state: dict[str, Any], policy: dict[str, Any] | None = None,
+    *,
+    no_provider_probes: bool = False,
 ) -> None:
     backends = policy.get("backends", {}) if policy else {}
     for run in state.get("runs", {}).values():
+        if run.get("status") == "stopped":
+            stopped_pid = run.get("pid")
+            if not isinstance(stopped_pid, int) or not pid_alive(stopped_pid):
+                stopped_backend = backends.get(str(run.get("backend", "")), {})
+                target = _invocation_capture_target(run)
+                if target is not None:
+                    from ai_task.sessions import capture_provider_session
+
+                    capture_provider_session(
+                        root, run, stopped_backend,
+                        preserve_bound=bool(run.get("native_resume_attempt")),
+                    )
+                    capture_worker_usage(
+                        root, run, stopped_backend,
+                        None if target is run else target,
+                    )
+                cleanup_zcode_home(root, run)
         if run.get("status") not in {"running", "paused"}:
+            continue
+        # Synchronous controller ownership: a native
+        # continuation, a `run --wait` process and a quota resume each finalize
+        # their own attempt. While that controller is alive, its startup,
+        # fallback and finalization intervals must not be reaped, have the task
+        # lease released, or be classified from an ended attempt's streams.
+        # Each owner key is checked on its own (a dead owner cannot mask a
+        # live one, same rule as lease pruning); a dead controller falls
+        # through to ordinary orphan recovery.
+        controller_live = any(
+            isinstance(owner, int) and pid_alive(owner) is True
+            for owner in (
+                run.get("sync_controller_pid"),
+                run.get("native_resume_controller_pid"),
+            )
+        )
+        if controller_live:
             continue
         if run.get("in_session"):
             # No process to watch: the teamlead's subagent reports through
@@ -1189,6 +1477,7 @@ def refresh_runs(
                     f"in-session worker did not report within {timeout}s; record "
                     "its outcome with `ai-task worker-done` or re-run",
                     policy,
+                    no_provider_probes=no_provider_probes,
                 )
             continue
         pid = run.get("pid")
@@ -1206,6 +1495,7 @@ def refresh_runs(
                     "orphaned: run is running with no live backend pid "
                     "(supervisor likely killed); recover or re-run",
                     policy,
+                    no_provider_probes=no_provider_probes,
                 )
             continue
         try:
@@ -1220,7 +1510,17 @@ def refresh_runs(
             # reaper.
             exit_code = read_detached_exit_status(root, run)
             if exit_code is not None:
-                finalize_detached_run(root, state, run, exit_code, policy)
+                # The wrapper writes at exit. Use its file timestamp because
+                # active supervision can observe that exit much later.
+                try:
+                    exited = (root / run["exit_status_path"]).stat().st_mtime
+                    run["worker_finished_at"] = dt.datetime.fromtimestamp(exited, tz=dt.timezone.utc).isoformat()
+                except (OSError, KeyError, ValueError, OverflowError):
+                    pass
+                finalize_detached_run(
+                    root, state, run, exit_code, policy,
+                    no_provider_probes=no_provider_probes,
+                )
             else:
                 reap_orphaned_run(
                     root,
@@ -1229,12 +1529,15 @@ def refresh_runs(
                     "process exited; exact exit code unavailable for detached run — "
                     "recover or re-run",
                     policy,
+                    no_provider_probes=no_provider_probes,
                 )
 
 
 def print_operator_alerts(snapshot: dict[str, Any]) -> bool:
     """Human summary for limit/cooldown before the run list."""
     lines: list[str] = []
+    for warning in snapshot.get("delivery_health", {}).get("warnings", []):
+        lines.append(f"- delivery: {warning['message']}. {warning['recommendation']}")
     # Credential-dead backends first: the chain is known-broken
     # before a limit forces the fallback onto a backend that can never work.
     for name, info in snapshot.get("backend_credentials", {}).items():
@@ -1334,9 +1637,13 @@ def print_quota_status_summary(root: Path, policy: dict[str, Any]) -> bool:
 
 
 def status_summary(
-    root: Path, state: dict[str, Any], policy: dict[str, Any], tasks: list[Task]
+    root: Path, state: dict[str, Any], policy: dict[str, Any], tasks: list[Task],
+    *,
+    read_only: bool = False,
+    no_provider_probes: bool = False,
 ) -> dict[str, Any]:
-    refresh_runs(root, state, policy)
+    if not read_only:
+        refresh_runs(root, state, policy, no_provider_probes=no_provider_probes)
     runs = list(state.get("runs", {}).values())
     running = 0
     in_session_waiting = 0
@@ -1359,6 +1666,7 @@ def status_summary(
     prune_stale_leases(state)
     prune_stale_quota_reservations(state)
     leased = list(state.get("leases", {}).keys())
+    checkpoints = wave_checkpoint_views(state)
     return {
         "active_runs": running,
         "running_count": running,
@@ -1372,6 +1680,16 @@ def status_summary(
             str(reservation.get("task_id", ""))
             for reservation in active_quota_reservations(state)
         ],
+        "wave_checkpoint_running_count": sum(
+            not item["terminal"] for item in checkpoints
+        ),
+        "wave_checkpoint_failed_count": sum(
+            item["terminal"] and bool(item["failed_branches"])
+            for item in checkpoints
+        ),
+        "wave_checkpoint_ready_count": sum(
+            item["verdict_ready"] for item in checkpoints
+        ),
         "blocked_by_deps": blocked_by_dependencies(
             tasks, state, extra_done_ids=archived_done_ids(root)
         ),
@@ -1424,6 +1742,7 @@ def backends_health(
         credential = (
             backend_credential_dead(state, name) if state is not None else None
         )
+        setup_problem = zcode_setup_problem(backend) if enabled and available else None
         reason: str | None = None
         if not enabled:
             reason = "disabled in policy"
@@ -1431,18 +1750,19 @@ def backends_health(
             reason = f"command not found on PATH: {backend.get('command', '')}"
         elif credential is not None:
             reason = str(credential.get("reason") or "credential failure")
+        elif setup_problem:
+            reason = setup_problem
         rows.append(
             {
                 "name": name,
                 "enabled": enabled,
                 "available": available,
-                "usable": enabled and available and credential is None,
+                "usable": enabled and available and credential is None and setup_problem is None,
                 "unusable_reason": reason,
                 "credential_dead": credential is not None,
                 "fix": (
                     str(credential.get("fix") or backend_auth_fix(backend))
-                    if credential is not None
-                    else None
+                    if credential is not None else backend_auth_fix(backend) if setup_problem else None
                 ),
                 "command": str(backend.get("command", "")),
             }
@@ -1451,11 +1771,14 @@ def backends_health(
 
 
 def refresh_status_state(
-    root: Path, state: dict[str, Any], policy: dict[str, Any]
+    root: Path, state: dict[str, Any], policy: dict[str, Any],
+    *,
+    no_provider_probes: bool = False,
 ) -> None:
     backends = policy.get("backends", {})
-    refresh_runs(root, state, policy)
-    refresh_cooldowns(root, state, policy)
+    refresh_runs(root, state, policy, no_provider_probes=no_provider_probes)
+    if not no_provider_probes:
+        refresh_cooldowns(root, state, policy)
     for run in state.get("runs", {}).values():
         if run.get("status") not in {"running", "paused"}:
             continue
@@ -1481,16 +1804,25 @@ def build_status_snapshot(
     state: dict[str, Any],
     *,
     task_id: str | None = None,
+    current_attempt: bool = False,
+    no_provider_probes: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     tasks = parse_backlog(root)
-    refresh_status_state(root, state, policy)
-    summary = status_summary(root, state, policy, tasks)
+    if not read_only:
+        refresh_status_state(root, state, policy, no_provider_probes=no_provider_probes)
+    summary = status_summary(
+        root, state, policy, tasks, no_provider_probes=no_provider_probes, read_only=read_only
+    )
     runs_out: list[dict[str, Any]] = []
+    attempt_deadline = time.monotonic() + 1 if current_attempt else 0
+    attempt_budget = CLAUDE_ATTEMPT_STATUS_LIMIT
     for run in sorted(
         state.get("runs", {}).values(), key=lambda item: str(item.get("created_at", ""))
     ):
         supervision = run.get("supervision", {})
         run_status = run.get("status")
+        checkpoint = checkpoint_for_run(state, str(run.get("id") or ""))
         idle_seconds = (
             supervision.get("idle_seconds")
             if run_status in {"running", "paused"}
@@ -1502,6 +1834,14 @@ def build_status_snapshot(
                 "task_id": run.get("task_id"),
                 "task_title": run.get("task_title"),
                 "status": run_status,
+                "delivery_stage": (
+                    wave_checkpoint_delivery_stage(checkpoint)
+                    if checkpoint is not None
+                    else run_status
+                ),
+                "wave_checkpoint_id": (
+                    checkpoint.get("id") if checkpoint is not None else None
+                ),
                 "backend": run.get("backend"),
                 "model": run.get("model"),
                 "effort": run.get("effort"),
@@ -1514,7 +1854,10 @@ def build_status_snapshot(
                 "pid": run.get("pid"),
                 "pid_alive": pid_alive(run.get("pid")),
                 "exit_code": run.get("exit_code"),
-                "signals": list(supervision.get("signals", [])),
+                "signals": list(supervision.get("signals", [])) + (
+                    ["late_worker_activity"] if run.get("worker_ownership_pending") else []
+                ),
+                **worker_activity_view(run),
                 "idle_seconds": idle_seconds,
                 "status_note": run.get("status_note"),
                 "resume_after": run.get("resume_after"),
@@ -1534,8 +1877,17 @@ def build_status_snapshot(
                 "out_of_scope_edits": run.get("out_of_scope_edits"),
                 "sensitive_file_edits": run.get("sensitive_file_edits"),
                 "backend_unusable_reason": run.get("backend_unusable_reason"),
+                "provider_error": run.get("provider_error"),
             }
         )
+        if current_attempt:
+            probe = (
+                bool(attempt_budget) and time.monotonic() < attempt_deadline
+                and run_status in {"running", "paused"} and CLAUDE_ATTEMPT_BINDING in run
+            )
+            if probe:
+                attempt_budget -= 1
+            runs_out[-1]["current_attempt"] = claude_attempt_status(root, run, probe=probe)
     cooldowns_out: dict[str, Any] = {}
     for name, info in state.get("backend_cooldowns", {}).items():
         cooldowns_out[name] = {
@@ -1561,7 +1913,9 @@ def build_status_snapshot(
         tasks, state, policy, task_id, extra_done_ids=archived_done_ids(root)
     )
     if routing_task is not None:
-        routing_out = build_routing_info(routing_task, policy, state, root)
+        routing_out = build_routing_info(
+            routing_task, policy, state, root, no_provider_probes=no_provider_probes
+        )
     snapshot_out: dict[str, Any] = {
         "schema_version": 1,
         "generated_at": now(),
@@ -1571,6 +1925,7 @@ def build_status_snapshot(
         "summary": summary,
         "backlog": backlog_summary(root, state, policy),
         "runs": runs_out,
+        "wave_checkpoints": wave_checkpoint_views(state),
         "backend_cooldowns": cooldowns_out,
         "backend_credentials": credentials_out,
         "backends": backends_health(policy, state),
@@ -1587,6 +1942,7 @@ def build_status_snapshot(
     # can see whether calibration data is accumulating. Always present (best-effort,
     # available=False until the first sample is written).
     snapshot_out["quota_telemetry"] = quota_telemetry_summary(root, policy)
+    snapshot_out["delivery_health"] = delivery_health(state, tasks)
     return snapshot_out
 
 
@@ -1611,6 +1967,7 @@ def mark_run_waiting_quota(
     reservation is released — the budget is freed while the run waits for reset.
     """
     run["status"] = "waiting_quota"
+    run.pop(CLAUDE_ATTEMPT_BINDING, None)
     run["finished_at"] = now()
     # First quota pause starts the resume_max_wait_seconds wall clock.
     if not run.get("first_paused_at"):
@@ -1649,7 +2006,6 @@ def mark_run_waiting_quota(
 
 
 def rearm_waiting_quota_run(
-    root: Path,
     state: dict[str, Any],
     policy: dict[str, Any],
     run: dict[str, Any],
@@ -1696,7 +2052,39 @@ def rearm_waiting_quota_run(
         diff_summary="(probe failed; no new attempt launched)",
     )
     run.setdefault("resume_receipts", []).append(receipt)
-    append_run_log_note(root, run, run["status_note"])
+
+
+def _quota_schedule(run: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(run.get(key) for key in (
+        "status", "task_id", "resume_after", "quota_window", "first_paused_at",
+        "resume_attempts", "resume_attempts_remaining", "quota_resume_generation",
+        "sync_controller_pid", "packet", "run_dir", "worktree_path",
+    ))
+
+
+def _restore_quota_view(root: Path, state: dict[str, Any], run: dict[str, Any]) -> None:
+    """Discard a rejected writer's edits so a later status save cannot apply them."""
+    latest = load_state(root)
+    current = latest["runs"].get(run.get("id"))
+    if isinstance(current, dict):
+        run.clear()
+        run.update(current)
+        latest["runs"][run["id"]] = run
+    state.clear()
+    state.update(latest)
+
+
+def _save_quota_transition(
+    root: Path, state: dict[str, Any], run: dict[str, Any],
+    condition: Callable[[dict[str, Any]], bool], outcome: str,
+    *, log_note: bool = False,
+) -> str:
+    if not save_state(root, state, if_current=condition):
+        _restore_quota_view(root, state, run)
+        return "stale_quota_resume"
+    if log_note:
+        append_run_log_note(root, run, run["status_note"])
+    return outcome
 
 
 def resume_quota_run(
@@ -1704,6 +2092,7 @@ def resume_quota_run(
     state: dict[str, Any],
     policy: dict[str, Any],
     run: dict[str, Any],
+    *, refresh_policy=None,
 ) -> str:
     """Attempt to auto-resume one waiting_quota run after its window reset.
 
@@ -1717,20 +2106,43 @@ def resume_quota_run(
     needs_review (lease + reservation released); a fresh limit re-arms or exhausts
     the budget. Returns a short outcome label for logging/JSON.
     """
+    require_workflow_writer(root)
     run_id = str(run.get("id", ""))
+    task_id = str(run.get("task_id", ""))
+    schedule = _quota_schedule(run)
+
+    def current_run(latest: dict[str, Any]) -> dict[str, Any]:
+        return latest.get("runs", {}).get(run_id) or {}
+
+    def owns_lease(latest: dict[str, Any]) -> bool:
+        return latest.get("leases", {}).get(task_id, {}).get("run_id") == run_id
+
+    def same_wait(latest: dict[str, Any]) -> bool:
+        current = current_run(latest)
+        lease = latest.get("leases", {}).get(task_id)
+        return (
+            current.get("status") == "waiting_quota"
+            and not current.get("in_session")
+            and not worker_ownership_hold(latest, task_id)
+            and (not lease or owns_lease(latest))
+            and _quota_schedule(current) == schedule
+            and resume_after_is_due(current.get("resume_after"))
+        )
+
     if run.get("in_session"):
         # Resuming would launch a headless worker on the packet, the token path
         # the in-session executor exists to avoid.
-        run["status_note"] = (
-            "waiting_quota: in-session run is never auto-resumed; re-run it with an "
-            "in-session backend after the window resets"
-        )
         return "in_session_not_resumed"
     if quota_resume_attempts_used(run) >= quota_resume_max_attempts(policy):
-        run["status_note"] = (
-            "waiting_quota: auto-resume budget exhausted — left waiting for operator"
-        )
         return "budget_exhausted"
+    latest = load_state(root)
+    if not same_wait(latest):
+        _restore_quota_view(root, state, run)
+        return "stale_quota_resume"
+    # This run already occupies one slot while waiting. Recheck that slot
+    # before spending a retry or starting a provider probe.
+    if not wave_capacity(root, policy, 1, active=wave_active(latest) - 1)["allowed"]:
+        die("wave storage blocked: keep the waiting run and retry when space is available")
     # Re-derive the resume time from a fresh snapshot BEFORE consuming a retry
     # attempt. A wake driven by one window's reset while a longer
     # window is still at/over stop (five_hour reset, seven_day still blocked) must
@@ -1760,8 +2172,9 @@ def resume_quota_run(
                 "stopped; left waiting for operator (raise resume_max_wait_seconds, "
                 "wait, or allow a non-Claude fallback)"
             )
-            append_run_log_note(root, run, run["status_note"])
-            return "wait_cap_exceeded"
+            return _save_quota_transition(
+                root, state, run, same_wait, "wait_cap_exceeded", log_note=True
+            )
         run["resume_after"] = derived_resume
         run["quota_window"] = derived_window
         remaining = max(0, max_attempts - quota_resume_attempts_used(run))
@@ -1781,66 +2194,116 @@ def resume_quota_run(
             diff_summary="(still blocked on wake; no attempt launched)",
         )
         run.setdefault("resume_receipts", []).append(receipt)
-        append_run_log_note(root, run, run["status_note"])
-        return "rearmed_still_blocked"
+        return _save_quota_transition(
+            root, state, run, same_wait, "rearmed_still_blocked", log_note=True
+        )
     backends = policy.get("backends", {})
     claude_backend = backends.get("claude", {})
     if not claude_backend.get("enabled", False) or not backend_available(
         claude_backend
     ):
         rearm_waiting_quota_run(
-            root, state, policy, run, reason="Claude backend unavailable on probe"
+            state, policy, run, reason="Claude backend unavailable on probe"
         )
-        return "probe_failed"
+        return _save_quota_transition(
+            root, state, run, same_wait, "probe_failed", log_note=True
+        )
     # Probe Claude recovery using the same cooldown probe path. A
     # successful probe clears any Claude cooldown; a failed probe sets one we reuse
     # to schedule the next wake.
     if not probe_backend_recovery(root, state, policy, "claude"):
         rearm_waiting_quota_run(
-            root, state, policy, run, reason="Claude still limited on probe"
+            state, policy, run, reason="Claude still limited on probe"
         )
-        return "probe_failed"
+        return _save_quota_transition(
+            root, state, run, same_wait, "probe_failed", log_note=True
+        )
 
+    # A probe may outlast a space or policy change. No attempt has been
+    # consumed yet and the durable waiting record still owns this slot.
+    latest = load_state(root)
+    if not same_wait(latest):
+        _restore_quota_view(root, state, run)
+        return "stale_quota_resume"
+    limits = refresh_policy() if refresh_policy is not None else policy
+    if not wave_capacity(root, limits, 1, active=wave_active(latest) - 1)["allowed"]:
+        die("wave storage blocked: keep the waiting run and retry when space is available")
     packet_rel = str(run.get("packet", "") or "")
     packet_path = root / packet_rel if packet_rel else None
     if packet_path is None or not packet_path.exists():
         run["status_note"] = "waiting_quota: original packet missing; cannot resume"
-        return "packet_missing"
+        return _save_quota_transition(root, state, run, same_wait, "packet_missing")
     prompt = packet_path.read_text(encoding="utf-8")
-    # a CLI updated while the run waited may drop the settings JSON.
+    # A CLI updated while the run waited may drop the settings JSON.
     blocked = claude_settings_launch_block(claude_backend, root)
     if blocked:
         run["status_note"] = f"waiting_quota: claude settings canary refused the resume: {blocked}"
-        append_run_log_note(root, run, run["status_note"])
-        return "settings_canary_failed"
+        return _save_quota_transition(
+            root, state, run, same_wait, "settings_canary_failed", log_note=True
+        )
     run_cwd = resolve_run_cwd(root, run)
     workspace = run_cwd if run.get("worktree_path") else None
-    used = quota_resume_attempts_used(run) + 1
-    run["resume_attempts"] = used
-    run["status"] = "running"
-    run["finished_at"] = None
-    run["resume_attempts_remaining"] = max(0, quota_resume_max_attempts(policy) - used)
-    append_run_log_note(
-        root,
-        run,
-        f"resume attempt {used}: Claude recovered, re-launching same packet in "
-        f"{run.get('worktree_path') or 'main working tree'}",
-    )
-    save_state(root, state)
-
     run_dir = root / str(run.get("run_dir", ""))
     run_dir.mkdir(parents=True, exist_ok=True)
+    used = quota_resume_attempts_used(run) + 1
     attempt_stdout = run_dir / f"resume-{used}-stdout.log"
     attempt_stderr = run_dir / f"resume-{used}-stderr.log"
     attempt_command = backend_command(claude_backend, prompt, workspace=workspace)
+    attempt_env = backend_env(claude_backend, root=root)
+    attempt_command = prepare_claude_attempt(
+        run, "claude", attempt_command, run_cwd, attempt_env,
+    )
+    generation = uuid.uuid4().hex
+    controller = os.getpid()
+    if CLAUDE_ATTEMPT_BINDING in run:
+        run[CLAUDE_ATTEMPT_BINDING]["quota_generation"] = generation
+
+    def owns_attempt(latest: dict[str, Any]) -> bool:
+        current = current_run(latest)
+        return (
+            current.get("quota_resume_generation") == generation
+            and current.get("sync_controller_pid") == controller
+            and current.get("status") in {"running", "paused"}
+            and owns_lease(latest)
+        )
+
+    run["resume_attempts"] = used
+    run["status"] = "running"
+    run["finished_at"] = None
+    # The FIRST persisted running state already identifies THIS attempt
+    # generation, exactly like a native continuation before spawn:
+    # prospective backend, command and stream paths, no inherited exit code
+    # (the ended attempt's stays in attempts[]) and no dead ended-attempt pid
+    # for a concurrent sweep to reap. This process is the attempt's synchronous
+    # controller; while it is alive, status neither reaps the resume nor
+    # releases its lease, and a controller that dies falls through to ordinary
+    # orphan recovery.
+    run["quota_resume_generation"] = generation
+    run["sync_controller_pid"] = controller
+    run["pid"] = None
+    run.pop("exit_code", None)
+    run["backend"] = "claude"
+    run.update(backend_model_info(claude_backend))
+    run["command"] = attempt_command
+    run["stdout"] = str(attempt_stdout.relative_to(root))
+    run["stderr"] = str(attempt_stderr.relative_to(root))
+    run["resume_attempts_remaining"] = max(0, quota_resume_max_attempts(policy) - used)
+    if not save_state(root, state, if_current=lambda latest: same_wait(latest) and owns_lease(latest)):
+        _restore_quota_view(root, state, run)
+        return "stale_quota_resume"
+
     sup = supervision_config(policy)
     stall_timeout = int(sup.get("stall_timeout_seconds", 0) or 0)
     auto_stop = bool(sup.get("auto_stop_on_stall", False))
 
-    def capture_pid(pid: int) -> None:
+    def capture_pid(pid: int) -> bool:
+        # Identity is already current from the pre-launch publication; the
+        # live pid completes it in the same save.
         run["pid"] = pid
-        save_state(root, state)
+        bind_claude_process(run, pid)
+        return save_state(root, state, if_current=owns_attempt)
 
+    attempt_started = now()
     if stall_timeout > 0:
         completed = wait_subprocess_with_supervision(
             attempt_command,
@@ -1851,7 +2314,7 @@ def resume_quota_run(
             policy=policy,
             stall_timeout=stall_timeout,
             auto_stop=auto_stop,
-            env=backend_env(claude_backend, root=root),
+            env=attempt_env,
             on_start=capture_pid,
         )
     else:
@@ -1861,9 +2324,14 @@ def resume_quota_run(
             prompt_input=backend_input(claude_backend, prompt),
             stdout_path=attempt_stdout,
             stderr_path=attempt_stderr,
-            env=backend_env(claude_backend, root=root),
+            env=attempt_env,
             on_start=capture_pid,
         )
+    attempt_finished = now()
+    if not owns_attempt(load_state(root)):
+        _restore_quota_view(root, state, run)
+        return "stale_quota_resume"
+    run.pop(CLAUDE_ATTEMPT_BINDING, None)
     log_text = ""
     for path in (attempt_stdout, attempt_stderr):
         log_text += path.read_text(encoding="utf-8", errors="replace")[-8000:]
@@ -1878,7 +2346,8 @@ def resume_quota_run(
             "resumed": True,
             "stdout": str(attempt_stdout.relative_to(root)),
             "stderr": str(attempt_stderr.relative_to(root)),
-            "finished_at": now(),
+            "started_at": attempt_started,
+            "finished_at": attempt_finished,
         }
     )
     if detect_limit(log_text, claude_backend):
@@ -1891,19 +2360,23 @@ def resume_quota_run(
             from_active_attempt=True,
         )
         run["status"] = "waiting_quota"
+        # Terminal for this attempt: release controller ownership; a later
+        # resume publishes its own.
+        run.pop("sync_controller_pid", None)
         run["finished_at"] = now()
         # Prefer a parsed reset hint from the new limit text, else cooldown timer.
         parsed = parse_limit_reset_after(log_text, policy)
         if parsed is not None:
             run["resume_after"] = parsed
         rearm_waiting_quota_run(
-            root,
             state,
             policy,
             run,
             reason="Claude limited again after resume",
         )
-        return "limited_again"
+        return _save_quota_transition(
+            root, state, run, owns_attempt, "limited_again", log_note=True
+        )
     run["backend"] = "claude"
     run.update(backend_model_info(claude_backend))
     run["command"] = attempt_command
@@ -1912,16 +2385,31 @@ def resume_quota_run(
     run["exit_code"] = completed.returncode
     run["finished_at"] = now()
     run["status"] = "needs_review" if completed.returncode == 0 else "failed"
+    # Terminal: the synchronous controller no longer owns the run.
+    run.pop("sync_controller_pid", None)
     run["status_note"] = (
         f"resumed after quota wait on attempt {used}: "
         f"{'completed' if completed.returncode == 0 else 'failed'}"
     )
-    # Out-of-scope backlog edit guard at finalize.
-    apply_scope_guard_at_finalize(root, policy, state, run)
-    # Main-checkout leak guard: hard-fail if this worktree-isolated run left NEW
-    # tracked edits on the MAIN checkout.
-    enforce_main_tree_clean_at_finalize(root, state, policy, run, fatal=True)
-    release_task_lease(state, str(run.get("task_id", "")))
-    release_quota_reservation(state, run_id)
-    append_run_log_note(root, run, run["status_note"])
-    return "resumed" if completed.returncode == 0 else "resume_failed"
+    # These observations can block on Git or the filesystem. A quota attempt
+    # owns its separate resume streams and creates no isolated backend home.
+    # Leave any shared provider scratch from an older attempt untouched here.
+    findings = _observe_scope_guard_at_finalize(root, policy, run)
+    leak = _observe_main_tree_leak(root, run)
+    if leak is not None:
+        findings.append(leak)
+    if not run.get("main_tree_leak"):
+        release_task_lease(state, task_id)
+        release_quota_reservation(state, run_id)
+    outcome = _save_quota_transition(
+        root, state, run, owns_attempt,
+        "resumed" if completed.returncode == 0 else "resume_failed", log_note=True,
+    )
+    if outcome == "stale_quota_resume":
+        return outcome
+    _publish_finalize_findings(
+        root, policy, state, run, findings, quota_generation=generation
+    )
+    if run.get("main_tree_leak"):
+        _refuse_main_tree_leak(run, run["main_tree_leak"])
+    return outcome

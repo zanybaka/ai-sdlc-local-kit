@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """Delivery artifact consistency checker.
 
-Validates that recent delivery commits have matching
-entries in the backlog store and CHANGELOG.md. Every id named in a commit
+Validates that recent delivery commits (the task ids of the repository) have
+a backlog entry and, for delivered tasks, a changelog entry. The id prefixes come from
+the repository's own ``backlog/id-registry.toml``, joined with the prefixes of its
+task files and ``BACKLOG.md`` checkbox lines (see ``ai_task/id_prefixes.py``), so the
+checker follows the prefixes of whatever repository ``--repo`` names. A token whose
+prefix is in none of those sources is not a task id. A run that recognises no task id
+at all prints a distinct "0 task ids recognised" warning to stderr (exit 0, because
+commits without a task id, such as docs-only or merge commits, are normal). Every id
+named in a commit
 subject must exist in the backlog — inline BACKLOG.md, a per-task file under
 ``backlog/tasks/``, or a rotated archive (legacy
 ``BACKLOG-NNN.md`` or ``backlog/archive/tasks/``); a CHANGELOG entry is
@@ -31,14 +38,31 @@ Designed for local verify flow and optional CI hook.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-TASK_ID_RE = re.compile(r"\b(TASKRUN-\d+|SKILL-\d+|RETRO-CMD-\d+)\b")
 DEFAULT_SINCE_COMMITS = 20
+
+
+def _load_id_prefixes():
+    """Load ``ai_task/id_prefixes.py`` by path: it needs no ``ai_task`` package import."""
+    path = Path(__file__).resolve().parent / "ai_task" / "id_prefixes.py"
+    spec = importlib.util.spec_from_file_location("ai_task_id_prefixes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+id_prefixes = _load_id_prefixes()
+
+# The pattern the helpers use when a caller passes none: it matches nothing, because the
+# task id prefixes belong to the repository. ``main`` and the Stop hook always pass the
+# pattern of the repository they check.
+TASK_ID_RE = id_prefixes.NEVER_MATCHES
 
 # rotated-out tasks live here. Files matching this glob (relative to
 # the repo root) are scanned alongside BACKLOG.md so a post-rotation check does
@@ -147,11 +171,13 @@ def git_log_messages(
     return result
 
 
-def extract_task_ids(messages: list[tuple[str, str]]) -> dict[str, str]:
+def extract_task_ids(
+    messages: list[tuple[str, str]], id_re: re.Pattern[str] = TASK_ID_RE
+) -> dict[str, str]:
     """Return {task_id: commit_hash} for all delivery task ids in commit subjects."""
     found: dict[str, str] = {}
     for sha, subject in messages:
-        for m in TASK_ID_RE.finditer(subject):
+        for m in id_re.finditer(subject):
             tid = m.group(0)
             if tid not in found:
                 found[tid] = sha
@@ -159,7 +185,9 @@ def extract_task_ids(messages: list[tuple[str, str]]) -> dict[str, str]:
 
 
 def ids_in_backlog(
-    backlog_path: Path, archive_paths: list[Path] | None = None
+    backlog_path: Path,
+    archive_paths: list[Path] | None = None,
+    id_re: re.Pattern[str] = TASK_ID_RE,
 ) -> set[str]:
     """Return all task ids mentioned in BACKLOG.md (any status).
 
@@ -170,36 +198,40 @@ def ids_in_backlog(
     found: set[str] = set()
     for path in [backlog_path, *(archive_paths or [])]:
         if path.exists():
-            found.update(TASK_ID_RE.findall(path.read_text(encoding="utf-8")))
+            found.update(id_re.findall(path.read_text(encoding="utf-8")))
     return found
 
 
 def ids_done_in_backlog(
-    backlog_path: Path, archive_paths: list[Path] | None = None
+    backlog_path: Path,
+    archive_paths: list[Path] | None = None,
+    id_re: re.Pattern[str] = TASK_ID_RE,
 ) -> set[str]:
     """Return task ids marked done ([x]) in BACKLOG.md (and archives if given)."""
     done: set[str] = set()
     for path in [backlog_path, *(archive_paths or [])]:
         if path.exists():
-            done.update(ids_done_in_text(path.read_text(encoding="utf-8")))
+            done.update(ids_done_in_text(path.read_text(encoding="utf-8"), id_re))
     return done
 
 
-def ids_done_in_text(text: str) -> set[str]:
+def ids_done_in_text(text: str, id_re: re.Pattern[str] = TASK_ID_RE) -> set[str]:
     """Return task ids on ``- [x]`` lines of one backlog text (index, task file, archive)."""
     done: set[str] = set()
     for line in text.splitlines():
         if re.match(r"\s*-\s*\[x\]", line):
-            done.update(m.group(0) for m in TASK_ID_RE.finditer(line))
+            done.update(m.group(0) for m in id_re.finditer(line))
     return done
 
 
-def ids_in_changelog(changelog_path: Path) -> set[str]:
+def ids_in_changelog(
+    changelog_path: Path, id_re: re.Pattern[str] = TASK_ID_RE
+) -> set[str]:
     """Return all task ids mentioned in CHANGELOG.md."""
     if not changelog_path.exists():
         return set()
     text = changelog_path.read_text(encoding="utf-8")
-    return set(TASK_ID_RE.findall(text))
+    return set(id_re.findall(text))
 
 
 def check_artifacts(
@@ -207,15 +239,16 @@ def check_artifacts(
     backlog_path: Path,
     changelog_path: Path,
     archive_paths: list[Path] | None = None,
+    id_re: re.Pattern[str] = TASK_ID_RE,
 ) -> list[dict]:
     """Return list of failure dicts for task ids missing from a required file.
 
     ``archive_paths`` extends the BACKLOG.md id lookup with rotated
     archive files so an id present only in the archive still resolves.
     """
-    backlog_ids = ids_in_backlog(backlog_path, archive_paths)
-    done_ids = ids_done_in_backlog(backlog_path, archive_paths)
-    changelog_ids = ids_in_changelog(changelog_path)
+    backlog_ids = ids_in_backlog(backlog_path, archive_paths, id_re)
+    done_ids = ids_done_in_backlog(backlog_path, archive_paths, id_re)
+    changelog_ids = ids_in_changelog(changelog_path, id_re)
     failures = []
     for tid, sha in sorted(task_ids.items()):
         missing_files = []
@@ -228,6 +261,23 @@ def check_artifacts(
                 {"task_id": tid, "commit": sha, "missing_from": missing_files}
             )
     return failures
+
+
+def zero_ids_note(commits: int, prefixes: set[str] | frozenset[str]) -> str:
+    """The distinct line for a run that recognised no task id in any commit."""
+    if not commits:
+        return "0 task ids recognised: there are no commits to check"
+    known = ", ".join(sorted(prefixes))
+    if not known:
+        return (
+            f"0 task ids recognised in {commits} commit(s): no task id prefix is known "
+            "(backlog/id-registry.toml is missing or unreadable, and there are no "
+            "task files or BACKLOG.md checkbox lines), so nothing could be matched"
+        )
+    return (
+        f"0 task ids recognised in {commits} commit(s) "
+        f"(known prefixes: {known}); commits without a task id are not checked"
+    )
 
 
 # the Stop hook of a Claude Code session. Pre-push catches a closed task
@@ -257,7 +307,9 @@ def push_base(repo: Path) -> str | None:
     return None
 
 
-def newly_done_ids(repo: Path, base: str) -> set[str]:
+def newly_done_ids(
+    repo: Path, base: str, id_re: re.Pattern[str] = TASK_ID_RE
+) -> set[str]:
     """Task ids that are [x] in the working tree but were not [x] at ``base``.
 
     Only backlog files that differ from ``base`` (or are new) are read, so the
@@ -278,14 +330,16 @@ def newly_done_ids(repo: Path, base: str) -> set[str]:
     for rel in sorted(paths):
         current = repo / rel
         if current.is_file():
-            now |= ids_done_in_text(current.read_text(encoding="utf-8"))
+            now |= ids_done_in_text(current.read_text(encoding="utf-8"), id_re)
         old = _git(repo, "show", f"{base}:{rel}")
         if old.returncode == 0:
-            before |= ids_done_in_text(old.stdout)
+            before |= ids_done_in_text(old.stdout, id_re)
     return now - before
 
 
-def session_task_ids(transcript: str | None) -> set[str] | None:
+def session_task_ids(
+    transcript: str | None, id_re: re.Pattern[str] = TASK_ID_RE
+) -> set[str] | None:
     """Task ids named in this session's own tool calls; None when unreadable.
 
     Several sessions share one checkout here, so a task another session closed
@@ -311,7 +365,7 @@ def session_task_ids(transcript: str | None) -> set[str] | None:
             continue
         for part in content:
             if isinstance(part, dict) and part.get("type") == "tool_use":
-                found |= set(TASK_ID_RE.findall(json.dumps(part.get("input") or {})))
+                found |= set(id_re.findall(json.dumps(part.get("input") or {})))
     return found
 
 
@@ -332,8 +386,11 @@ def stop_hook(payload: str) -> str:
     base = push_base(repo)
     if base is None:
         return ""
-    missing = newly_done_ids(repo, base) - ids_in_changelog(repo / "CHANGELOG.md")
-    own = session_task_ids(hook.get("transcript_path"))
+    id_re = id_prefixes.task_id_pattern(repo)
+    missing = newly_done_ids(repo, base, id_re) - ids_in_changelog(
+        repo / "CHANGELOG.md", id_re
+    )
+    own = session_task_ids(hook.get("transcript_path"), id_re)
     if own is not None:
         missing &= own
     if not missing:
@@ -341,9 +398,11 @@ def stop_hook(payload: str) -> str:
     ids = ", ".join(sorted(missing))
     reason = (
         f"{ids}: marked [x] since the last push, but CHANGELOG.md has no entry for it. "
-        "Add the entry under Unreleased, regenerate the index "
-        "(python3 scripts/backlog-store.py regenerate), commit and push, then answer "
-        "the owner. If the task is not done, put it back to [ ]."
+        "Add the entry under Unreleased. Skip regeneration for an inline backlog. "
+        "Only for a generated index with backlog/index-skeleton.md, set KIT to the absolute "
+        "kit checkout path and from the project root run "
+        "`python3 \"$KIT/scripts/backlog-store.py\" --repo . regenerate`. "
+        "Follow the project delivery rules. If the task is unfinished, put it back to [ ]."
     )
     return json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False)
 
@@ -394,22 +453,36 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
     messages = git_log_messages(repo, n=args.since, commits=specific_commits)
-    task_ids = extract_task_ids(messages)
+    prefixes = id_prefixes.task_prefixes(repo)
+    id_re = id_prefixes.id_pattern(prefixes)
+    task_ids = extract_task_ids(messages, id_re)
 
     index_failures = check_backlog_index(repo)
 
     if not task_ids and not index_failures:
+        note = zero_ids_note(len(messages), prefixes)
         if args.json:
-            print(json.dumps({"checked": 0, "failures": [], "status": "ok"}))
+            print(
+                json.dumps(
+                    {
+                        "checked": 0,
+                        "commits": len(messages),
+                        "failures": [],
+                        "status": "ok",
+                        "warning": note,
+                    }
+                )
+            )
         else:
             print("No delivery task ids found in recent commits.")
+        print(f"WARNING: {note}", file=sys.stderr)
         return 0
 
     # task blocks may live as per-task files; their ids (and the
     # rotated-out archive files) resolve exactly like inline / legacy-archive
     # ids do.
     failures = check_artifacts(
-        task_ids, backlog, changelog, store_files(repo) + archives
+        task_ids, backlog, changelog, store_files(repo) + archives, id_re
     )
     failures.extend(index_failures)
 
@@ -437,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 files = ", ".join(f["missing_from"])
                 print(f"  {f['task_id']} (commit {f['commit']}): missing from {files}")
         else:
-            print("OK: all task ids present in the backlog store and CHANGELOG.md.")
+            print("OK: backlog and changelog requirements passed.")
 
     return 1 if failures else 0
 
